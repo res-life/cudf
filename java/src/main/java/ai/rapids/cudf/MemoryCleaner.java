@@ -46,6 +46,9 @@ import java.util.stream.StreamSupport;
  */
 public final class MemoryCleaner {
   private static final boolean REF_COUNT_DEBUG = Boolean.getBoolean("ai.rapids.refcount.debug");
+  private static final boolean CLEANER_ENABLED =
+      REF_COUNT_DEBUG || Boolean.parseBoolean(
+          System.getProperty("ai.rapids.cudf.memoryCleaner.enabled", "true"));
   private static final Logger log = LoggerFactory.getLogger(MemoryCleaner.class);
   private static final AtomicLong idGen = new AtomicLong(0);
 
@@ -63,7 +66,7 @@ public final class MemoryCleaner {
    */
   public static abstract class Cleaner {
     private final List<RefCountDebugItem> refCountDebug;
-    public final long id = idGen.incrementAndGet();
+    public final long id = CLEANER_ENABLED ? idGen.incrementAndGet() : 0L;
     private boolean leakExpected = false;
 
     public Cleaner() {
@@ -105,7 +108,7 @@ public final class MemoryCleaner {
      */
     public final boolean clean(boolean logErrorIfNotClean) {
       boolean cleaned = cleanImpl(logErrorIfNotClean && !leakExpected);
-      if (cleaned) {
+      if (CLEANER_ENABLED && cleaned) {
         all.remove(id);
       }
       return cleaned;
@@ -277,6 +280,9 @@ public final class MemoryCleaner {
     }
 
     public void cleanAtShutdown() {
+      if (!CLEANER_ENABLED) {
+        return;
+      }
       // stop cleaner thread first
       ct.stopGracefully();
 
@@ -306,8 +312,10 @@ public final class MemoryCleaner {
   }
 
   static {
-    t.setDaemon(true);
-    t.start();
+    if (CLEANER_ENABLED) {
+      t.setDaemon(true);
+      t.start();
+    }
   }
 
   /**
@@ -323,87 +331,132 @@ public final class MemoryCleaner {
   }
 
   static void register(ColumnVector vec, Cleaner cleaner) {
-    // It is now registered...
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(vec, cleaner, collected, true));
   }
 
   static void register(Scalar s, Cleaner cleaner) {
-    // It is now registered...
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(s, cleaner, collected, true));
   }
 
   static void register(HostColumnVectorCore vec, Cleaner cleaner) {
-    // It is now registered...
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(vec, cleaner, collected, false));
   }
 
   static void register(MemoryBuffer buf, Cleaner cleaner) {
-    // It is now registered...
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(buf, cleaner, collected, buf instanceof BaseDeviceMemoryBuffer));
   }
 
   static void register(Cuda.Stream stream, Cleaner cleaner) {
-    // It is now registered...
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(stream, cleaner, collected, false));
   }
 
   static void register(Cuda.Event event, Cleaner cleaner) {
-    // It is now registered...
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(event, cleaner, collected, false));
   }
 
   static void register(CuFileDriver driver, Cleaner cleaner) {
-    // It is now registered...
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(driver, cleaner, collected, false));
   }
 
   static void register(CuFileBuffer buffer, Cleaner cleaner) {
-    // It is now registered...
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(buffer, cleaner, collected, false));
   }
 
   static void register(CuFileHandle handle, Cleaner cleaner) {
-    // It is now registered...
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(handle, cleaner, collected, false));
   }
 
   public static void register(CompiledExpression expr, Cleaner cleaner) {
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     // Both compilation modes retain device-backed literal values.
     all.put(cleaner.id, new CleanerWeakReference(expr, cleaner, collected, true));
   }
 
   public static void register(AstJitProgram program, Cleaner cleaner) {
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     // AST programs retain copied literal columns across evaluations.
     all.put(cleaner.id, new CleanerWeakReference(program, cleaner, collected, true));
   }
 
   static void register(HybridScanReader reader, Cleaner cleaner) {
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     // RMM blocker: wrapper can hold device memory (chunked_filter_row_mask).
     all.put(cleaner.id, new CleanerWeakReference(reader, cleaner, collected, true));
   }
 
   static void register(HybridScanMetadata metadata, Cleaner cleaner) {
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     // Host memory only, so not an RMM blocker.
     all.put(cleaner.id, new CleanerWeakReference(metadata, cleaner, collected, false));
   }
 
   static void register(HashJoin hashJoin, Cleaner cleaner) {
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(hashJoin, cleaner, collected, true));
   }
 
   static void register(DistinctHashJoin hashJoin, Cleaner cleaner) {
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(hashJoin, cleaner, collected, true));
   }
 
   static void register(FilteredJoin filteredJoin, Cleaner cleaner) {
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(filteredJoin, cleaner, collected, true));
   }
 
   static void register(JoinMatchContext context, Cleaner cleaner) {
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(context, cleaner, collected, true));
   }
 
   static void register(KeyRemapping keyRemapping, Cleaner cleaner) {
+    if (!CLEANER_ENABLED) {
+      return;
+    }
     all.put(cleaner.id, new CleanerWeakReference(keyRemapping, cleaner, collected, true));
   }
 
