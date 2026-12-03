@@ -10,6 +10,8 @@ package ai.rapids.cudf;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+
 /**
  * Abstract class for representing the Memory Buffer
  *
@@ -32,17 +34,27 @@ abstract public class MemoryBuffer implements AutoCloseable {
      *                 of invocation
      */
     void onClosed(int refCount);
+
+    /**
+     * If true, `onClosed` only needs to be invoked on the final close (`refCount == 0`),
+     * allowing intermediate reference-count decrements to bypass monitor synchronization.
+     */
+    default boolean invokeOnlyOnFinalClose() {
+      return false;
+    }
   }
 
   private static final Logger log = LoggerFactory.getLogger(MemoryBuffer.class);
+  private static final AtomicIntegerFieldUpdater<MemoryBuffer> REF_COUNT_UPDATER =
+      AtomicIntegerFieldUpdater.newUpdater(MemoryBuffer.class, "refCount");
   protected final long address;
   protected final long length;
-  protected boolean closed = false;
-  protected int refCount = 0;
+  protected volatile boolean closed = false;
+  protected volatile int refCount = 0;
   protected final MemoryBufferCleaner cleaner;
   protected final long id;
 
-  private EventHandler eventHandler;
+  private volatile EventHandler eventHandler;
 
   public static abstract class MemoryBufferCleaner extends MemoryCleaner.Cleaner{}
 
@@ -103,7 +115,8 @@ abstract public class MemoryBuffer implements AutoCloseable {
     this.cleaner = cleaner;
     if (cleaner != null) {
       this.id = cleaner.id;
-      incRefCount();
+      this.refCount = 1;
+      cleaner.addRef();
       MemoryCleaner.register(this, cleaner);
     } else {
       this.id = -1;
@@ -218,28 +231,70 @@ abstract public class MemoryBuffer implements AutoCloseable {
    * Returns the current event handler for this buffer or null if no handler
    * is associated or this buffer is closed.
    */
-  public synchronized EventHandler getEventHandler() {
+  public EventHandler getEventHandler() {
     return this.eventHandler;
+  }
+
+  private synchronized void closeSynchronized() {
+    int newRef = REF_COUNT_UPDATER.decrementAndGet(this);
+    cleaner.delRef();
+    try {
+      if (newRef == 0) {
+        cleaner.clean(false);
+        closed = true;
+      } else if (newRef < 0) {
+        cleaner.logRefCountDebug("double free " + this);
+        throw new IllegalStateException("Close called too many times " + this);
+      }
+    } finally {
+      EventHandler handler = this.eventHandler;
+      if (handler != null) {
+        handler.onClosed(newRef);
+      }
+    }
   }
 
   /**
    * Close this buffer and free memory
    */
-  public synchronized void close() {
+  public void close() {
     if (cleaner != null) {
-      refCount--;
+      EventHandler handler = this.eventHandler;
+      if (handler != null && !handler.invokeOnlyOnFinalClose()) {
+        closeSynchronized();
+        return;
+      }
+      int newRef = REF_COUNT_UPDATER.decrementAndGet(this);
       cleaner.delRef();
+      if (newRef > 0) {
+        EventHandler current = this.eventHandler;
+        if (current != null && !current.invokeOnlyOnFinalClose()) {
+          synchronized (this) {
+            current = this.eventHandler;
+            if (current != null && !current.invokeOnlyOnFinalClose()) {
+              current.onClosed(newRef);
+            }
+          }
+        }
+        return;
+      }
       try {
-        if (refCount == 0) {
+        if (newRef == 0) {
           cleaner.clean(false);
           closed = true;
-        } else if (refCount < 0) {
+        } else {
           cleaner.logRefCountDebug("double free " + this);
           throw new IllegalStateException("Close called too many times " + this);
         }
       } finally {
-        if (eventHandler != null) {
-          eventHandler.onClosed(refCount);
+        EventHandler current = this.eventHandler;
+        if (current != null && (newRef == 0 || !current.invokeOnlyOnFinalClose())) {
+          synchronized (this) {
+            current = this.eventHandler;
+            if (current != null && (newRef == 0 || !current.invokeOnlyOnFinalClose())) {
+              current.onClosed(newRef);
+            }
+          }
         }
       }
     }
@@ -262,15 +317,15 @@ abstract public class MemoryBuffer implements AutoCloseable {
    * Increment the reference count for this column.  You need to call close on this
    * to decrement the reference count again.
    */
-  public synchronized void incRefCount() {
-    refCount++;
+  public void incRefCount() {
+    REF_COUNT_UPDATER.incrementAndGet(this);
     cleaner.addRef();
   }
 
   /**
    * Get the current reference count for this buffer.
    */
-  public synchronized int getRefCount() {
+  public int getRefCount() {
     return refCount;
   }
 }

@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -617,11 +617,15 @@ public class HostMemoryBuffer extends MemoryBuffer {
    * @return a host buffer that will need to be closed independently from this buffer.
    */
   @Override
-  public final synchronized HostMemoryBuffer slice(long offset, long len) {
+  public final HostMemoryBuffer slice(long offset, long len) {
     addressOutOfBoundsCheck(address + offset, len, "slice");
-    refCount++;
-    cleaner.addRef();
-    return new HostMemoryBuffer(address + offset, len, this);
+    incRefCount();
+    try {
+      return new HostMemoryBuffer(address + offset, len, this);
+    } catch (Throwable t) {
+      close();
+      throw t;
+    }
   }
 
   /**

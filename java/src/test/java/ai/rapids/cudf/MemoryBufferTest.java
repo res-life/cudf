@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2021-2022, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -9,6 +9,12 @@ package ai.rapids.cudf;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -204,6 +210,55 @@ public class MemoryBufferTest extends CudfTestBase {
 
       assertNull(b.setEventHandler(handler2));
       assertEquals(handler2, b.setEventHandler(handler));
+    }
+  }
+
+  @Test
+  public void testFinalCloseOnlyEventHandlerAndConcurrentSlicing() throws Exception {
+    final AtomicInteger onClosedCalls = new AtomicInteger(0);
+    final AtomicInteger lastRefCount = new AtomicInteger(-1);
+    final int numThreads = 8;
+    final int itersPerThread = 500;
+    ExecutorService pool = Executors.newFixedThreadPool(numThreads);
+    CountDownLatch start = new CountDownLatch(1);
+    List<Future<?>> futures = new ArrayList<>();
+    try {
+      try (HostMemoryBuffer b = hostMemoryAllocator.allocate(4096)) {
+        b.setEventHandler(new MemoryBuffer.EventHandler() {
+          @Override
+          public void onClosed(int refCount) {
+            onClosedCalls.incrementAndGet();
+            lastRefCount.set(refCount);
+          }
+
+          @Override
+          public boolean invokeOnlyOnFinalClose() {
+            return true;
+          }
+        });
+        for (int t = 0; t < numThreads; t++) {
+          final int tid = t;
+          futures.add(pool.submit(() -> {
+            start.await();
+            for (int i = 0; i < itersPerThread; i++) {
+              try (HostMemoryBuffer slice = b.slice((tid * 64L) % 2048, 64)) {
+                assertEquals(64, slice.getLength());
+              }
+            }
+            return null;
+          }));
+        }
+        start.countDown();
+        for (Future<?> f : futures) {
+          f.get();
+        }
+        assertEquals(0, onClosedCalls.get());
+        assertEquals(1, b.getRefCount());
+      }
+      assertEquals(1, onClosedCalls.get());
+      assertEquals(0, lastRefCount.get());
+    } finally {
+      pool.shutdownNow();
     }
   }
 }
