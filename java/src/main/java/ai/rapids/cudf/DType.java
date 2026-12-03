@@ -273,6 +273,16 @@ public final class DType {
     return DType.fromNative(dt.nativeId, scale);
   }
 
+  static DType fromNativeNonDecimalOrNull(int nativeId) {
+    if (nativeId >= 0 && nativeId < SINGLETON_DTYPE_LOOKUP.length) {
+      DType ret = SINGLETON_DTYPE_LOOKUP[nativeId];
+      assert ret == null || ret.typeId.nativeId == nativeId : "Something went wrong and it looks like " +
+          "SINGLETON_DTYPE_LOOKUP is out of sync";
+      return ret;
+    }
+    return null;
+  }
+
   /**
    * Factory method for DType instances
    * @param nativeId nativeId of DataTypeEnun

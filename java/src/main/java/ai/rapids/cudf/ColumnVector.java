@@ -54,6 +54,7 @@ public final class ColumnVector extends ColumnView {
 
   private int refCount;
   private EventHandler eventHandler;
+  private long cachedDeviceMemorySize = -1L;
 
   /**
    * Wrap an existing on device cudf::column with the corresponding ColumnVector. The new
@@ -166,6 +167,25 @@ public final class ColumnVector extends ColumnView {
     incRefCountInternal(true);
   }
 
+  private ColumnVector(long viewAddress, DeviceMemoryBuffer contiguousBuffer,
+      DType type, long rows, long nullCount) {
+    super(new OffHeapState(viewAddress, contiguousBuffer), type, rows, nullCount);
+    MemoryCleaner.register(this, offHeap);
+
+    this.refCount = 0;
+    incRefCountInternal(true);
+  }
+
+  @Override
+  public long getDeviceMemorySize() {
+    long size = cachedDeviceMemorySize;
+    if (size < 0L) {
+      size = super.getDeviceMemorySize();
+      cachedDeviceMemorySize = size;
+    }
+    return size;
+  }
+
 
   /**
    * For a ColumnVector this is really just incrementing the reference count.
@@ -211,6 +231,12 @@ public final class ColumnVector extends ColumnView {
    */
   public static ColumnVector fromViewWithContiguousAllocation(long columnViewAddress, DeviceMemoryBuffer buffer) {
     return new ColumnVector(columnViewAddress, buffer);
+  }
+
+  public static ColumnVector fromViewWithContiguousAllocation(
+      long columnViewAddress, DeviceMemoryBuffer buffer,
+      DType type, long rows, long nullCount) {
+    return new ColumnVector(columnViewAddress, buffer, type, rows, nullCount);
   }
 
   /**
