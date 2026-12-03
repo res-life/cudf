@@ -31,6 +31,15 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   protected final long nullCount;
   protected final ColumnVector.OffHeapState offHeap;
 
+  private static DType getNativeType(long viewHandle) {
+    int typeId = ColumnView.getNativeTypeId(viewHandle);
+    DType ret = DType.fromNativeNonDecimalOrNull(typeId);
+    if (ret != null) {
+      return ret;
+    }
+    return DType.fromNative(typeId, ColumnView.getNativeTypeScale(viewHandle));
+  }
+
   /**
    * Constructs a Column View given a native view address. This asserts that if the ColumnView is
    * of nested-type it doesn't contain non-empty nulls
@@ -40,7 +49,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   ColumnView(long address) {
     this.viewHandle = address;
     try {
-      this.type = DType.fromNative(ColumnView.getNativeTypeId(viewHandle), ColumnView.getNativeTypeScale(viewHandle));
+      this.type = getNativeType(viewHandle);
       this.rows = ColumnView.getNativeRowCount(viewHandle);
       this.nullCount = ColumnView.getNativeNullCount(viewHandle);
       this.offHeap = null;
@@ -66,12 +75,27 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     offHeap = state;
     try {
       viewHandle = state.getViewHandle();
-      type = DType.fromNative(ColumnView.getNativeTypeId(viewHandle), ColumnView.getNativeTypeScale(viewHandle));
+      type = getNativeType(viewHandle);
       rows = ColumnView.getNativeRowCount(viewHandle);
       nullCount = ColumnView.getNativeNullCount(viewHandle);
       AssertEmptyNulls.assertNullsAreEmpty(this);
     } catch (Throwable t) {
       // cleanup offHeap
+      offHeap.clean(false);
+      viewHandle = 0;
+      throw t;
+    }
+  }
+
+  protected ColumnView(ColumnVector.OffHeapState state, DType type, long rows, long nullCount) {
+    offHeap = state;
+    try {
+      viewHandle = state.getViewHandle();
+      this.type = type;
+      this.rows = rows;
+      this.nullCount = nullCount >= 0 ? nullCount : ColumnView.getNativeNullCount(viewHandle);
+      AssertEmptyNulls.assertNullsAreEmpty(this);
+    } catch (Throwable t) {
       offHeap.clean(false);
       viewHandle = 0;
       throw t;
@@ -5237,7 +5261,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   private static native long getNativeOffsetsAddress(long viewHandle) throws CudfException;
   private static native long getNativeOffsetsLength(long viewHandle) throws CudfException;
 
-  private static native long getNativeValidityAddress(long viewHandle) throws CudfException;
+  static native long getNativeValidityAddress(long viewHandle) throws CudfException;
   private static native long getNativeValidityLength(long viewHandle) throws CudfException;
 
   static native long makeCudfColumnView(int type, int scale, long data, long dataSize, long offsets,

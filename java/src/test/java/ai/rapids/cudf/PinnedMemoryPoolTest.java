@@ -8,6 +8,12 @@
 package ai.rapids.cudf;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
@@ -201,5 +207,38 @@ class PinnedMemoryPoolTest extends CudfTestBase {
     ptr2 = Rmm.allocFromFallbackPinnedPool(15*1024L); // this does
     Rmm.freeFromFallbackPinnedPool(ptr, 15*1024L); // free from pool
     Rmm.freeFromFallbackPinnedPool(ptr2, 15*1024L); // free from fallback
+  }
+
+  @Test
+  void testConcurrentAllocAndFree() throws Exception {
+    final long poolSize = 16L * 1024 * 1024;
+    PinnedMemoryPool.initialize(poolSize);
+    int numThreads = 8;
+    int itersPerThread = 200;
+    ExecutorService pool = Executors.newFixedThreadPool(numThreads);
+    CountDownLatch start = new CountDownLatch(1);
+    List<Future<?>> futures = new ArrayList<>();
+    try {
+      for (int t = 0; t < numThreads; t++) {
+        final int tid = t;
+        futures.add(pool.submit(() -> {
+          start.await();
+          for (int i = 0; i < itersPerThread; i++) {
+            try (HostMemoryBuffer buf = PinnedMemoryPool.tryAllocate(4096)) {
+              assertNotNull(buf);
+              buf.setInt(0, tid * 1000 + i);
+              assertEquals(tid * 1000 + i, buf.getInt(0));
+            }
+          }
+          return null;
+        }));
+      }
+      start.countDown();
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    } finally {
+      pool.shutdownNow();
+    }
   }
 }

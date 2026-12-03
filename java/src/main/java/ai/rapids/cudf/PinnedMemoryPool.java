@@ -15,6 +15,7 @@ import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * This is the JNI interface to an RMM pool backed by pinned host memory.
@@ -26,6 +27,7 @@ public final class PinnedMemoryPool implements AutoCloseable {
   // Do NOT use singleton_ directly!  Use the getSingleton accessor instead.
   private static volatile PinnedMemoryPool singleton_ = null;
   private static volatile Future<PinnedMemoryPool> initFuture = null;
+  private final ReentrantReadWriteLock poolLock = new ReentrantReadWriteLock();
   private long poolHandle;
   private long poolSize;
 
@@ -253,26 +255,54 @@ public final class PinnedMemoryPool implements AutoCloseable {
 
   @Override
   public void close() {
-    Rmm.releasePinnedPoolMemoryResource(this.poolHandle);
-    this.poolHandle = -1;
+    poolLock.writeLock().lock();
+    try {
+      if (this.poolHandle != -1) {
+        Rmm.releasePinnedPoolMemoryResource(this.poolHandle);
+        this.poolHandle = -1;
+      }
+    } finally {
+      poolLock.writeLock().unlock();
+    }
   }
 
   /**
    * This makes an attempt to allocate pinned memory, and if the pinned memory allocation fails
    * it will return null, instead of throw.
    */
-  private synchronized HostMemoryBuffer tryAllocateInternal(long bytes) {
-    long allocated = Rmm.allocFromPinnedPool(this.poolHandle, bytes);
+  private HostMemoryBuffer tryAllocateInternal(long bytes) {
+    final long allocated;
+    poolLock.readLock().lock();
+    try {
+      if (this.poolHandle == -1) {
+        throw new IllegalStateException("Pinned memory pool has been closed");
+      }
+      allocated = Rmm.allocFromPinnedPool(this.poolHandle, bytes);
+    } finally {
+      poolLock.readLock().unlock();
+    }
     if (allocated == -1) {
       return null;
-    } else {
+    }
+    try {
       return new HostMemoryBuffer(allocated, bytes,
               new PinnedHostBufferCleaner(allocated, bytes));
+    } catch (Throwable t) {
+      free(allocated, bytes);
+      throw t;
     }
   }
 
-  private synchronized void free(long address, long size) {
-    Rmm.freeFromPinnedPool(this.poolHandle, address, size);
+  private void free(long address, long size) {
+    poolLock.readLock().lock();
+    try {
+      if (this.poolHandle == -1) {
+        throw new IllegalStateException("Pinned memory pool has been closed");
+      }
+      Rmm.freeFromPinnedPool(this.poolHandle, address, size);
+    } finally {
+      poolLock.readLock().unlock();
+    }
   }
 
   /**

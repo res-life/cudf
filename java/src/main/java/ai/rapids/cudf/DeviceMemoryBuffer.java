@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2019-2023, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -145,10 +145,15 @@ public class DeviceMemoryBuffer extends BaseDeviceMemoryBuffer {
    * @return a device buffer that will need to be closed independently from this buffer.
    */
   @Override
-  public synchronized final DeviceMemoryBuffer slice(long offset, long len) {
+  public final DeviceMemoryBuffer slice(long offset, long len) {
     addressOutOfBoundsCheck(address + offset, len, "slice");
     incRefCount();
-    return new DeviceMemoryBuffer(getAddress() + offset, len, this);
+    try {
+      return new DeviceMemoryBuffer(getAddress() + offset, len, this);
+    } catch (Throwable t) {
+      close();
+      throw t;
+    }
   }
 
   /**
@@ -156,12 +161,17 @@ public class DeviceMemoryBuffer extends BaseDeviceMemoryBuffer {
    * @param view the view to use as a reference.
    * @return the sliced buffer.
    */
-  synchronized final BaseDeviceMemoryBuffer sliceFrom(DeviceMemoryBufferView view) {
+  final BaseDeviceMemoryBuffer sliceFrom(DeviceMemoryBufferView view) {
     if (view == null) {
       return null;
     }
     addressOutOfBoundsCheck(view.address, view.length, "sliceFrom");
     incRefCount();
-    return new DeviceMemoryBuffer(view.address, view.length, this);
+    try {
+      return new DeviceMemoryBuffer(view.address, view.length, this);
+    } catch (Throwable t) {
+      close();
+      throw t;
+    }
   }
 }

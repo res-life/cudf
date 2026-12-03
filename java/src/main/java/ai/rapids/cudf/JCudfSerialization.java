@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -594,7 +594,9 @@ public class JCudfSerialization {
    * Visible for testing
    */
   static final class DataOutputStreamWriter extends DataWriter {
-    private final byte[] arrayBuffer = new byte[1024 * 128];
+    private static final ThreadLocal<byte[]> ARRAY_BUFFER =
+        ThreadLocal.withInitial(() -> new byte[1024 * 128]);
+    private final byte[] arrayBuffer = ARRAY_BUFFER.get();
     private final DataOutputStream dout;
 
     public DataOutputStreamWriter(DataOutputStream dout) {

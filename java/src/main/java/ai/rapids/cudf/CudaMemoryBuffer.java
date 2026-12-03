@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2021, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -105,9 +105,14 @@ public class CudaMemoryBuffer extends BaseDeviceMemoryBuffer {
    * @return a device buffer that will need to be closed independently from this buffer.
    */
   @Override
-  public synchronized final CudaMemoryBuffer slice(long offset, long len) {
+  public final CudaMemoryBuffer slice(long offset, long len) {
     addressOutOfBoundsCheck(address + offset, len, "slice");
     incRefCount();
-    return new CudaMemoryBuffer(getAddress() + offset, len, this);
+    try {
+      return new CudaMemoryBuffer(getAddress() + offset, len, this);
+    } catch (Throwable t) {
+      close();
+      throw t;
+    }
   }
 }
