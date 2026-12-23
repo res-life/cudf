@@ -9,6 +9,7 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/find.hpp>
 #include <cudf/strings/string_view.cuh>
@@ -21,16 +22,46 @@
 #include <cooperative_groups/scan.h>
 #include <cuda/stream>
 
+#include <algorithm>
+
 namespace cudf {
 namespace strings {
 namespace detail {
 namespace {
 
+struct inline_string_target {
+  static constexpr size_type max_bytes = 64;
+  char bytes[max_bytes]{};
+  size_type size{};
+
+  [[nodiscard]] __device__ size_type size_bytes() const noexcept { return size; }
+
+  [[nodiscard]] __device__ bool matches(char const* str) const noexcept
+  {
+    for (size_type i = 0; i < size; ++i) {
+      if (str[i] != bytes[i]) { return false; }
+    }
+    return true;
+  }
+};
+
+struct device_string_target {
+  string_view view;
+
+  [[nodiscard]] __device__ size_type size_bytes() const noexcept { return view.size_bytes(); }
+
+  [[nodiscard]] __device__ bool matches(char const* str) const noexcept
+  {
+    return view.compare(str, view.size_bytes()) == 0;
+  }
+};
+
 /**
  * @brief String per warp function for find_instance
  */
+template <typename TargetAccessor>
 CUDF_KERNEL void find_instance_warp_parallel_fn(column_device_view const d_strings,
-                                                string_view const d_target,
+                                                TargetAccessor const d_target,
                                                 size_type const instance,
                                                 size_type* d_results)
 {
@@ -56,7 +87,7 @@ CUDF_KERNEL void find_instance_warp_parallel_fn(column_device_view const d_strin
   while (byte_count + d_target.size_bytes() <= d_str.size_bytes()) {
     size_type const is_char =
       (itr + d_target.size_bytes() <= end) && !is_utf8_continuation_char(*itr);
-    size_type const found = is_char && (d_target.compare(itr, d_target.size_bytes()) == 0);
+    size_type const found = is_char && d_target.matches(itr);
     // count of threads that matched in this warp and produce an offset in each thread
     auto const found_count = cg::reduce(warp, found, cg::plus<size_type>());
     auto const found_scan  = cg::inclusive_scan(warp, found);
@@ -99,7 +130,6 @@ std::unique_ptr<column> find_instance(strings_column_view const& input,
   // if input is empty or all-null then we are done
   if (input.size() == input.null_count()) { return results; }
 
-  auto d_target  = target.value(stream);
   auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
   auto d_results = results->mutable_view().data<size_type>();
 
@@ -107,8 +137,23 @@ std::unique_ptr<column> find_instance(strings_column_view const& input,
   constexpr thread_index_type warp_size  = cudf::detail::warp_size;
   static_assert(block_size % warp_size == 0, "block size must be a multiple of warp size");
   cudf::detail::grid_1d grid{input.size() * warp_size, block_size};
-  find_instance_warp_parallel_fn<<<grid.num_blocks, grid.num_threads_per_block, 0, stream.get()>>>(
-    *d_strings, d_target, instance, d_results);
+
+  if (target.has_host_value() && target.size() <= inline_string_target::max_bytes) {
+    inline_string_target h_target{};
+    auto const host_str = target.host_value();
+    h_target.size       = static_cast<size_type>(host_str.size());
+    std::ranges::copy(host_str, h_target.bytes);
+    find_instance_warp_parallel_fn<<<grid.num_blocks,
+                                     grid.num_threads_per_block,
+                                     0,
+                                     stream.get()>>>(*d_strings, h_target, instance, d_results);
+  } else {
+    auto const d_target = device_string_target{target.value(stream)};
+    find_instance_warp_parallel_fn<<<grid.num_blocks,
+                                     grid.num_threads_per_block,
+                                     0,
+                                     stream.get()>>>(*d_strings, d_target, instance, d_results);
+  }
   CUDF_CUDA_TRY(cudaGetLastError());
 
   return results;
