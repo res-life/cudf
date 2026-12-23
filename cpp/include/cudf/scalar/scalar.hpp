@@ -15,9 +15,12 @@
 #include <rmm/device_scalar.hpp>
 
 #include <cuda/buffer>
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 /**
@@ -65,10 +68,19 @@ class scalar {
   void set_valid_async(bool is_valid, cuda::stream_ref stream = cudf::get_default_stream());
 
   /**
+   * @brief Returns whether the validity flag is currently stored on the host.
+   *
+   * @return true Validity can be read directly on the host without stream synchronization.
+   * @return false Validity lives in device memory.
+   */
+  [[nodiscard]] bool has_host_valid() const noexcept { return _host_valid.has_value(); }
+
+  /**
    * @brief Indicates whether the scalar contains a valid value.
    *
-   * @note Using the value when `is_valid() == false` is undefined behavior. In addition, this
-   * function does a stream synchronization.
+   * @note Using the value when `is_valid() == false` is undefined behavior. When validity is
+   * device-backed, this function synchronizes the given stream; when host-backed, it returns
+   * directly without synchronization.
    *
    * @param stream CUDA stream used for device memory operations.
    * @return true Value is valid
@@ -91,8 +103,17 @@ class scalar {
   [[nodiscard]] bool const* validity_data() const;
 
  protected:
-  data_type _type{type_id::EMPTY};              ///< Logical type of value in the scalar
-  cudf::detail::device_scalar<bool> _is_valid;  ///< Device bool signifying validity
+  data_type _type{type_id::EMPTY};  ///< Logical type of value in the scalar
+  cuda::stream_ref _stream{cudf::get_default_stream()};
+  cuda::mr::device_resource_ref _mr{cudf::get_current_device_resource_ref()};
+  std::optional<bool> _host_valid;  ///< Host validity when host-backed
+  mutable std::optional<cudf::detail::device_scalar<bool>>
+    _is_valid;  ///< Lazy device bool signifying validity
+
+  /**
+   * @brief Materialize device validity storage on demand for callers requiring a device pointer.
+   */
+  void ensure_device_valid() const;
 
   /**
    * @brief Move constructor for scalar.
@@ -556,6 +577,23 @@ class string_scalar : public scalar {
                          cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
+   * @brief Returns whether the string data is currently stored on the host.
+   *
+   * @return true String bytes are available on the host without stream synchronization.
+   * @return false String bytes reside only in device memory.
+   */
+  [[nodiscard]] bool has_host_value() const noexcept { return _host_data.has_value(); }
+
+  /**
+   * @brief Returns a host view of the string without stream synchronization.
+   *
+   * @note Caller must ensure `has_host_value()` is true.
+   *
+   * @return Host string_view referencing the stored string bytes
+   */
+  [[nodiscard]] std::string_view host_value() const noexcept { return *_host_data; }
+
+  /**
    * @brief Get the value of the scalar in a host std::string.
    *
    * @param stream CUDA stream used for device memory operations.
@@ -584,9 +622,14 @@ class string_scalar : public scalar {
   [[nodiscard]] char const* data() const;
 
  protected:
-  cuda::device_buffer<char> _data{
-    cudf::get_default_stream(),
-    cudf::get_current_device_resource_ref()};  ///< device memory containing the string
+  std::optional<std::string> _host_data;  ///< Host string data when host-backed
+  mutable std::optional<cuda::device_buffer<char>>
+    _data;  ///< Lazy device memory containing the string
+
+  /**
+   * @brief Materialize device string storage on demand for callers requiring a device pointer.
+   */
+  void ensure_device_data() const;
 };
 
 /**
