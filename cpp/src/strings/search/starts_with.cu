@@ -9,6 +9,7 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
+#include <cudf/strings/detail/inline_string_scalar.cuh>
 #include <cudf/strings/find.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/strings/strings_column_view.hpp>
@@ -59,7 +60,6 @@ std::unique_ptr<column> starts_ends_with_fn(strings_column_view const& strings,
     return results;
   }
 
-  auto d_target       = string_view(target.data(), target.size());
   auto strings_column = column_device_view::create(strings.parent(), stream, mr.as_temporary());
   auto d_strings      = *strings_column;
   // create output column
@@ -71,6 +71,22 @@ std::unique_ptr<column> starts_ends_with_fn(strings_column_view const& strings,
                                      mr);
   auto results_view = results->mutable_view();
   auto d_results    = results_view.data<bool>();
+  inline_string_scalar h_target{};
+  if (try_make_inline_string_scalar(target, h_target)) {
+    thrust::transform(
+      cudf::detail::exec_policy_nosync(stream, mr),
+      cuda::counting_iterator<size_type>{0},
+      cuda::counting_iterator<size_type>{strings_count},
+      d_results,
+      [d_strings, predicate, h_target] __device__(size_type idx) -> bool {
+        return !d_strings.is_null(idx) &&
+               bool{predicate(d_strings.element<string_view>(idx), h_target.view())};
+      });
+    results->set_null_count(strings.null_count());
+    return results;
+  }
+
+  auto d_target = string_view(target.data(), target.size());
   // set the bool values by evaluating the passed function
   thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::counting_iterator<size_type>{0},

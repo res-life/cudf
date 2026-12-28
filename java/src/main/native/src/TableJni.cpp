@@ -11,6 +11,7 @@
 #include "jni_utils.hpp"
 #include "jni_writer_data_sink.hpp"
 #include "multi_host_buffer_source.hpp"
+#include "scalar_jni_utils.hpp"
 
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column.hpp>
@@ -4528,6 +4529,49 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_scatterScalars(
       scalars_array.begin(), scalars_array.end(), std::back_inserter(input), [](auto& scalar) {
         return std::ref(*scalar);
       });
+    auto const map    = reinterpret_cast<cudf::column_view const*>(j_map);
+    auto const target = reinterpret_cast<cudf::table_view const*>(j_target);
+    return convert_table_with_row_count_for_return(env, cudf::scatter(input, *map, *target));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_scatterScalarsHost(JNIEnv* env,
+                                                                          jclass,
+                                                                          jintArray j_type_ids,
+                                                                          jintArray j_scales,
+                                                                          jbooleanArray j_valids,
+                                                                          jlongArray j_prim_bits,
+                                                                          jobjectArray j_bytes,
+                                                                          jlong j_map,
+                                                                          jlong j_target)
+{
+  JNI_NULL_CHECK(env, j_type_ids, "type ids array is null", 0);
+  JNI_NULL_CHECK(env, j_scales, "scales array is null", 0);
+  JNI_NULL_CHECK(env, j_valids, "valids array is null", 0);
+  JNI_NULL_CHECK(env, j_prim_bits, "prim bits array is null", 0);
+  JNI_NULL_CHECK(env, j_bytes, "bytes array is null", 0);
+  JNI_NULL_CHECK(env, j_map, "map column is null", 0);
+  JNI_NULL_CHECK(env, j_target, "target table is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    cudf::jni::native_jintArray type_ids(env, j_type_ids);
+    cudf::jni::native_jintArray scales(env, j_scales);
+    cudf::jni::native_jbooleanArray valids(env, j_valids);
+    cudf::jni::native_jlongArray prim_bits(env, j_prim_bits);
+    jsize const n = static_cast<jsize>(type_ids.size());
+    std::vector<std::unique_ptr<cudf::scalar>> owned;
+    owned.reserve(n);
+    std::vector<std::reference_wrapper<cudf::scalar const>> input;
+    input.reserve(n);
+    for (jsize i = 0; i < n; ++i) {
+      jbyteArray elem_bytes = static_cast<jbyteArray>(env->GetObjectArrayElement(j_bytes, i));
+      owned.push_back(cudf::jni::make_host_scalar_unique(
+        env, type_ids[i], scales[i], valids[i], prim_bits[i], elem_bytes));
+      if (elem_bytes != nullptr) { env->DeleteLocalRef(elem_bytes); }
+      input.emplace_back(*owned.back());
+    }
     auto const map    = reinterpret_cast<cudf::column_view const*>(j_map);
     auto const target = reinterpret_cast<cudf::table_view const*>(j_target);
     return convert_table_with_row_count_for_return(env, cudf::scatter(input, *map, *target));

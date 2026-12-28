@@ -11,6 +11,7 @@
 #include <cudf/detail/is_element_valid.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/lists/detail/copying.hpp>
 #include <cudf/lists/lists_column_view.hpp>
@@ -37,10 +38,16 @@ struct get_element_functor {
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
   {
-    auto s = make_fixed_width_scalar(data_type(type_to_id<T>()), stream, mr);
-
     using ScalarType = cudf::scalar_type_t<T>;
-    auto typed_s     = static_cast<ScalarType*>(s.get());
+    if (!input.has_nulls()) {
+      auto s = std::make_unique<ScalarType>(T{}, true, stream, mr);
+      CUDF_CUDA_TRY(cudf::detail::memcpy_async(
+        s->data(), input.data<T>() + input.offset() + index, sizeof(T), stream));
+      return s;
+    }
+
+    auto s       = make_fixed_width_scalar(data_type(type_to_id<T>()), stream, mr);
+    auto typed_s = static_cast<ScalarType*>(s.get());
 
     auto device_s   = get_scalar_device_view(*typed_s);
     auto device_col = column_device_view::create(input, stream);
@@ -143,6 +150,14 @@ struct get_element_functor {
                                      cudf::memory_resources mr)
   {
     using Type = typename T::rep;
+
+    if (!input.has_nulls()) {
+      auto result = std::make_unique<fixed_point_scalar<T>>(
+        Type{}, numeric::scale_type{input.type().scale()}, true, stream, mr);
+      CUDF_CUDA_TRY(cudf::detail::memcpy_async(
+        result->data(), input.data<Type>() + input.offset() + index, sizeof(Type), stream));
+      return result;
+    }
 
     auto device_col = column_device_view::create(input, stream);
 

@@ -20,6 +20,17 @@ enum class host_memory_kind : uint8_t { PINNED, PAGEABLE };
 void cuda_memcpy_async_impl(
   void* dst, void const* src, size_t size, host_memory_kind kind, cuda::stream_ref stream);
 
+inline constexpr std::size_t max_inline_small_device_write_bytes = 64;
+
+/**
+ * @brief Asynchronously writes a small host payload (up to 64 bytes) to device memory
+ * without requiring pinned host memory or host-side stream synchronization.
+ */
+void async_write_small_device_bytes(void* dst,
+                                    void const* src,
+                                    std::size_t size,
+                                    cuda::stream_ref stream);
+
 /**
  * @brief Wrapper around cudaMemcpyBatchAsync
  *

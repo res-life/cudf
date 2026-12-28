@@ -11,10 +11,13 @@
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/null_mask.hpp>
+#include <cudf/detail/offsets_iterator.cuh>
 #include <cudf/detail/structs/utilities.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/scalar/scalar_device_view.cuh>
 #include <cudf/strings/detail/strings_children.cuh>
+#include <cudf/strings/strings_column_view.hpp>
+#include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -25,6 +28,8 @@
 #include <cuda/std/optional>
 #include <cuda/stream>
 #include <thrust/transform.h>
+
+#include <cstring>
 
 namespace cudf {
 namespace binops {
@@ -322,6 +327,799 @@ std::unique_ptr<column> string_null_min_max(column_view const& lhs,
     *lhs_device_view, *rhs_device_view, op, output_type, lhs.size(), stream, mr);
 }
 
+template <typename T, int CmpKind>
+__global__ void host_scalar_cmp_kernel(T const* __restrict__ col,
+                                       T scalar_val,
+                                       bool* __restrict__ out,
+                                       size_type n)
+{
+  size_type const tid    = static_cast<size_type>(blockIdx.x) * blockDim.x + threadIdx.x;
+  size_type const stride = static_cast<size_type>(blockDim.x) * gridDim.x;
+  for (size_type i = tid; i < n; i += stride) {
+    T const v = col[i];
+    if constexpr (CmpKind == 0) {
+      out[i] = (v == scalar_val);
+    } else if constexpr (CmpKind == 1) {
+      out[i] = (v != scalar_val);
+    } else if constexpr (CmpKind == 2) {
+      out[i] = (v < scalar_val);
+    } else if constexpr (CmpKind == 3) {
+      out[i] = (v <= scalar_val);
+    } else if constexpr (CmpKind == 4) {
+      out[i] = (v > scalar_val);
+    } else {
+      out[i] = (v >= scalar_val);
+    }
+  }
+}
+
+template <typename T, bool IsNotEq>
+__global__ void host_scalar_null_eq_kernel(T const* __restrict__ col,
+                                           bitmask_type const* __restrict__ col_mask,
+                                           size_type col_offset,
+                                           bool col_nullable,
+                                           T scalar_val,
+                                           bool scalar_valid,
+                                           bool* __restrict__ out,
+                                           size_type n)
+{
+  size_type const tid    = static_cast<size_type>(blockIdx.x) * blockDim.x + threadIdx.x;
+  size_type const stride = static_cast<size_type>(blockDim.x) * gridDim.x;
+  for (size_type i = tid; i < n; i += stride) {
+    bool const cv = !col_nullable || bit_is_set(col_mask, i + col_offset);
+    bool eq       = false;
+    if (cv && scalar_valid) {
+      eq = (col[i] == scalar_val);
+    } else if (!cv && !scalar_valid) {
+      eq = true;
+    }
+    out[i] = IsNotEq ? !eq : eq;
+  }
+}
+
+template <typename T, int ArithKind>
+__global__ void host_scalar_arith_kernel(T const* __restrict__ col,
+                                         T scalar_val,
+                                         T* __restrict__ out,
+                                         size_type n)
+{
+  size_type const tid    = static_cast<size_type>(blockIdx.x) * blockDim.x + threadIdx.x;
+  size_type const stride = static_cast<size_type>(blockDim.x) * gridDim.x;
+  for (size_type i = tid; i < n; i += stride) {
+    T const v = col[i];
+    if constexpr (ArithKind == 0) {
+      out[i] = v + scalar_val;
+    } else if constexpr (ArithKind == 1) {
+      out[i] = v - scalar_val;
+    } else if constexpr (ArithKind == 2) {
+      out[i] = scalar_val - v;
+    } else if constexpr (ArithKind == 3) {
+      out[i] = v * scalar_val;
+    } else if constexpr (ArithKind == 4) {
+      out[i] = v / scalar_val;
+    } else {
+      out[i] = scalar_val / v;
+    }
+  }
+}
+
+template <typename T, int BitKind>
+__global__ void host_scalar_bitwise_kernel(T const* __restrict__ col,
+                                           T scalar_val,
+                                           T* __restrict__ out,
+                                           size_type n)
+{
+  size_type const tid    = static_cast<size_type>(blockIdx.x) * blockDim.x + threadIdx.x;
+  size_type const stride = static_cast<size_type>(blockDim.x) * gridDim.x;
+  for (size_type i = tid; i < n; i += stride) {
+    T const v = col[i];
+    if constexpr (BitKind == 0) {
+      out[i] = v & scalar_val;
+    } else if constexpr (BitKind == 1) {
+      out[i] = v | scalar_val;
+    } else {
+      out[i] = v ^ scalar_val;
+    }
+  }
+}
+
+template <typename T, int ShiftKind>
+__global__ void host_scalar_shift_kernel(T const* __restrict__ col,
+                                         int32_t shift_amt,
+                                         T* __restrict__ out,
+                                         size_type n)
+{
+  size_type const tid    = static_cast<size_type>(blockIdx.x) * blockDim.x + threadIdx.x;
+  size_type const stride = static_cast<size_type>(blockDim.x) * gridDim.x;
+  for (size_type i = tid; i < n; i += stride) {
+    T const v = col[i];
+    if constexpr (ShiftKind == 0) {
+      out[i] = static_cast<T>(v << shift_amt);
+    } else if constexpr (ShiftKind == 1) {
+      out[i] = static_cast<T>(v >> shift_amt);
+    } else {
+      out[i] = static_cast<T>(static_cast<cuda::std::make_unsigned_t<T>>(v) >> shift_amt);
+    }
+  }
+}
+
+template <bool IsAnd>
+__global__ void fast_bool_scalar_logical_nonnull_kernel(bool const* __restrict__ col,
+                                                        bool scalar_val,
+                                                        bool* __restrict__ out,
+                                                        size_type n)
+{
+  size_type const tid    = static_cast<size_type>(blockIdx.x) * blockDim.x + threadIdx.x;
+  size_type const stride = static_cast<size_type>(blockDim.x) * gridDim.x;
+  for (size_type i = tid; i < n; i += stride) {
+    if constexpr (IsAnd) {
+      out[i] = col[i] && scalar_val;
+    } else {
+      out[i] = col[i] || scalar_val;
+    }
+  }
+}
+
+template <bool IsAnd>
+__global__ void fast_bool_scalar_null_logical_kernel(bool const* __restrict__ col,
+                                                     bitmask_type const* __restrict__ col_mask,
+                                                     size_type col_offset,
+                                                     bool col_nullable,
+                                                     bool scalar_val,
+                                                     bool scalar_valid,
+                                                     bool* __restrict__ out,
+                                                     bitmask_type* __restrict__ out_mask,
+                                                     size_type n)
+{
+  size_type const num_words = (n + 31) / 32;
+  size_type const warp_id   = (static_cast<size_type>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  size_type const num_warps = (static_cast<size_type>(gridDim.x) * blockDim.x) >> 5;
+  int const lane            = threadIdx.x & 31;
+  for (size_type w = warp_id; w < num_words; w += num_warps) {
+    size_type const i = (w << 5) + lane;
+    bool ov           = true;
+    if (i < n) {
+      bool const cv = !col_nullable || bit_is_set(col_mask, i + col_offset);
+      bool const x  = col[i];
+      if constexpr (IsAnd) {
+        bool const lf = cv && !x;
+        bool const rf = scalar_valid && !scalar_val;
+        bool const bv = cv && scalar_valid;
+        ov            = lf || rf || bv;
+        out[i]        = bv && !lf && !rf;
+      } else {
+        bool const lt = cv && x;
+        bool const rt = scalar_valid && scalar_val;
+        bool const bv = cv && scalar_valid;
+        ov            = lt || rt || bv;
+        out[i]        = lt || rt;
+      }
+    }
+    bitmask_type const word = __ballot_sync(0xffffffffu, ov);
+    if (lane == 0) { out_mask[w] = word; }
+  }
+}
+
+template <typename Rep>
+bool launch_host_scalar_rep_op(mutable_column_view& out,
+                               column_view const& col,
+                               Rep scalar_val,
+                               bool scalar_valid,
+                               bool scalar_is_lhs,
+                               binary_operator op,
+                               bool allow_arith_add_sub,
+                               bool allow_arith_mul,
+                               bool allow_arith_div,
+                               cuda::stream_ref stream)
+{
+  size_type const n = out.size();
+  if (n == 0) { return true; }
+  constexpr int kBlock = 256;
+  int const grid       = static_cast<int>(std::min<int64_t>((n + kBlock - 1) / kBlock, 4096));
+  auto const* d_col    = col.data<Rep>();
+
+  if (out.type().id() == type_id::BOOL8) {
+    auto* d_out = out.data<bool>();
+    switch (op) {
+      case binary_operator::EQUAL:
+        host_scalar_cmp_kernel<Rep, 0>
+          <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+        return true;
+      case binary_operator::NOT_EQUAL:
+        host_scalar_cmp_kernel<Rep, 1>
+          <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+        return true;
+      case binary_operator::LESS:
+        if (scalar_is_lhs) {
+          host_scalar_cmp_kernel<Rep, 4>
+            <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+        } else {
+          host_scalar_cmp_kernel<Rep, 2>
+            <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+        }
+        return true;
+      case binary_operator::LESS_EQUAL:
+        if (scalar_is_lhs) {
+          host_scalar_cmp_kernel<Rep, 5>
+            <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+        } else {
+          host_scalar_cmp_kernel<Rep, 3>
+            <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+        }
+        return true;
+      case binary_operator::GREATER:
+        if (scalar_is_lhs) {
+          host_scalar_cmp_kernel<Rep, 2>
+            <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+        } else {
+          host_scalar_cmp_kernel<Rep, 4>
+            <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+        }
+        return true;
+      case binary_operator::GREATER_EQUAL:
+        if (scalar_is_lhs) {
+          host_scalar_cmp_kernel<Rep, 3>
+            <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+        } else {
+          host_scalar_cmp_kernel<Rep, 5>
+            <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+        }
+        return true;
+      case binary_operator::NULL_EQUALS:
+        host_scalar_null_eq_kernel<Rep, false><<<grid, kBlock, 0, stream.get()>>>(
+          d_col, col.null_mask(), col.offset(), col.nullable(), scalar_val, scalar_valid, d_out, n);
+        return true;
+      case binary_operator::NULL_NOT_EQUALS:
+        host_scalar_null_eq_kernel<Rep, true><<<grid, kBlock, 0, stream.get()>>>(
+          d_col, col.null_mask(), col.offset(), col.nullable(), scalar_val, scalar_valid, d_out, n);
+        return true;
+      default: break;
+    }
+  }
+
+  if constexpr (std::is_same_v<Rep, bool>) {
+    if (col.type().id() == type_id::BOOL8 && out.type().id() == type_id::BOOL8 &&
+        out.offset() == 0) {
+      auto* d_out = out.data<bool>();
+      if (op == binary_operator::LOGICAL_AND ||
+          (op == binary_operator::NULL_LOGICAL_AND && !out.nullable())) {
+        fast_bool_scalar_logical_nonnull_kernel<true>
+          <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+        return true;
+      }
+      if (op == binary_operator::LOGICAL_OR ||
+          (op == binary_operator::NULL_LOGICAL_OR && !out.nullable())) {
+        fast_bool_scalar_logical_nonnull_kernel<false>
+          <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+        return true;
+      }
+      if (op == binary_operator::NULL_LOGICAL_AND || op == binary_operator::NULL_LOGICAL_OR) {
+        size_type const num_words = (n + 31) / 32;
+        int const wgrid           = static_cast<int>(std::min<int64_t>((num_words + 7) / 8, 4096));
+        if (op == binary_operator::NULL_LOGICAL_AND) {
+          fast_bool_scalar_null_logical_kernel<true>
+            <<<wgrid, kBlock, 0, stream.get()>>>(d_col,
+                                                 col.null_mask(),
+                                                 col.offset(),
+                                                 col.nullable(),
+                                                 scalar_val,
+                                                 scalar_valid,
+                                                 d_out,
+                                                 out.null_mask(),
+                                                 n);
+        } else {
+          fast_bool_scalar_null_logical_kernel<false>
+            <<<wgrid, kBlock, 0, stream.get()>>>(d_col,
+                                                 col.null_mask(),
+                                                 col.offset(),
+                                                 col.nullable(),
+                                                 scalar_val,
+                                                 scalar_valid,
+                                                 d_out,
+                                                 out.null_mask(),
+                                                 n);
+        }
+        return true;
+      }
+    }
+    return false;
+  } else {
+    if (out.type() != col.type()) { return false; }
+    auto* d_out = out.data<Rep>();
+    if (allow_arith_add_sub && op == binary_operator::ADD) {
+      host_scalar_arith_kernel<Rep, 0>
+        <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+      return true;
+    }
+    if (allow_arith_add_sub && op == binary_operator::SUB) {
+      if (scalar_is_lhs) {
+        host_scalar_arith_kernel<Rep, 2>
+          <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+      } else {
+        host_scalar_arith_kernel<Rep, 1>
+          <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+      }
+      return true;
+    }
+    if constexpr (!std::is_same_v<Rep, __int128_t>) {
+      if (allow_arith_mul && op == binary_operator::MUL) {
+        host_scalar_arith_kernel<Rep, 3>
+          <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+        return true;
+      }
+      if constexpr (std::is_floating_point_v<Rep>) {
+        if (allow_arith_div && (op == binary_operator::DIV || op == binary_operator::TRUE_DIV)) {
+          if (scalar_is_lhs) {
+            host_scalar_arith_kernel<Rep, 5>
+              <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+          } else {
+            host_scalar_arith_kernel<Rep, 4>
+              <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+          }
+          return true;
+        }
+      } else if constexpr (cuda::std::is_integral_v<Rep>) {
+        if (allow_arith_div && op == binary_operator::DIV && !scalar_is_lhs && scalar_val != 0 &&
+            (!cuda::std::is_signed_v<Rep> || scalar_val != static_cast<Rep>(-1))) {
+          host_scalar_arith_kernel<Rep, 4>
+            <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+          return true;
+        }
+        if (allow_arith_add_sub) {
+          if (op == binary_operator::BITWISE_AND) {
+            host_scalar_bitwise_kernel<Rep, 0>
+              <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+            return true;
+          }
+          if (op == binary_operator::BITWISE_OR) {
+            host_scalar_bitwise_kernel<Rep, 1>
+              <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+            return true;
+          }
+          if (op == binary_operator::BITWISE_XOR) {
+            host_scalar_bitwise_kernel<Rep, 2>
+              <<<grid, kBlock, 0, stream.get()>>>(d_col, scalar_val, d_out, n);
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+}
+
+template <typename Rep>
+bool launch_host_scalar_shift_op(mutable_column_view& out,
+                                 column_view const& col,
+                                 int32_t shift_amt,
+                                 binary_operator op,
+                                 cuda::stream_ref stream)
+{
+  size_type const n = out.size();
+  if (n == 0) { return true; }
+  constexpr int kBlock = 256;
+  int const grid       = static_cast<int>(std::min<int64_t>((n + kBlock - 1) / kBlock, 4096));
+  auto const* d_col    = col.data<Rep>();
+  auto* d_out          = out.data<Rep>();
+  if (op == binary_operator::SHIFT_LEFT) {
+    host_scalar_shift_kernel<Rep, 0><<<grid, kBlock, 0, stream.get()>>>(d_col, shift_amt, d_out, n);
+    return true;
+  }
+  if (op == binary_operator::SHIFT_RIGHT) {
+    host_scalar_shift_kernel<Rep, 1><<<grid, kBlock, 0, stream.get()>>>(d_col, shift_amt, d_out, n);
+    return true;
+  }
+  if (op == binary_operator::SHIFT_RIGHT_UNSIGNED) {
+    host_scalar_shift_kernel<Rep, 2><<<grid, kBlock, 0, stream.get()>>>(d_col, shift_amt, d_out, n);
+    return true;
+  }
+  return false;
+}
+
+bool try_host_fixed_width_scalar_binary_op(mutable_column_view& out,
+                                           column_view const& col,
+                                           scalar const& s,
+                                           bool scalar_is_lhs,
+                                           binary_operator op,
+                                           nan_semantics semantics,
+                                           cuda::stream_ref stream)
+{
+  if (!scalar_is_lhs &&
+      (op == binary_operator::SHIFT_LEFT || op == binary_operator::SHIFT_RIGHT ||
+       op == binary_operator::SHIFT_RIGHT_UNSIGNED) &&
+      s.type().id() == type_id::INT32 && out.type() == col.type() && s.has_host_valid()) {
+    auto const& ns = static_cast<numeric_scalar<int32_t> const&>(s);
+    if (s.host_valid() && ns.has_host_value()) {
+      int32_t const shift_amt = ns.host_value();
+      switch (col.type().id()) {
+        case type_id::INT8:
+          return launch_host_scalar_shift_op<int8_t>(out, col, shift_amt, op, stream);
+        case type_id::INT16:
+          return launch_host_scalar_shift_op<int16_t>(out, col, shift_amt, op, stream);
+        case type_id::INT32:
+          return launch_host_scalar_shift_op<int32_t>(out, col, shift_amt, op, stream);
+        case type_id::INT64:
+          return launch_host_scalar_shift_op<int64_t>(out, col, shift_amt, op, stream);
+        case type_id::UINT8:
+          return launch_host_scalar_shift_op<uint8_t>(out, col, shift_amt, op, stream);
+        case type_id::UINT16:
+          return launch_host_scalar_shift_op<uint16_t>(out, col, shift_amt, op, stream);
+        case type_id::UINT32:
+          return launch_host_scalar_shift_op<uint32_t>(out, col, shift_amt, op, stream);
+        case type_id::UINT64:
+          return launch_host_scalar_shift_op<uint64_t>(out, col, shift_amt, op, stream);
+        default: break;
+      }
+    }
+  }
+  if (col.type() != s.type() || !is_fixed_width(s.type()) || !s.has_host_valid()) { return false; }
+  bool const sv = s.host_valid();
+  switch (s.type().id()) {
+    case type_id::BOOL8: {
+      auto const& ns = static_cast<numeric_scalar<bool> const&>(s);
+      if (sv && !ns.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<bool>(
+        out, col, sv ? ns.host_value() : false, sv, scalar_is_lhs, op, false, false, false, stream);
+    }
+    case type_id::INT8: {
+      auto const& ns = static_cast<numeric_scalar<int8_t> const&>(s);
+      if (sv && !ns.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<int8_t>(out,
+                                               col,
+                                               sv ? ns.host_value() : int8_t{0},
+                                               sv,
+                                               scalar_is_lhs,
+                                               op,
+                                               true,
+                                               true,
+                                               false,
+                                               stream);
+    }
+    case type_id::INT16: {
+      auto const& ns = static_cast<numeric_scalar<int16_t> const&>(s);
+      if (sv && !ns.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<int16_t>(out,
+                                                col,
+                                                sv ? ns.host_value() : int16_t{0},
+                                                sv,
+                                                scalar_is_lhs,
+                                                op,
+                                                true,
+                                                true,
+                                                false,
+                                                stream);
+    }
+    case type_id::INT32: {
+      auto const& ns = static_cast<numeric_scalar<int32_t> const&>(s);
+      if (sv && !ns.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<int32_t>(out,
+                                                col,
+                                                sv ? ns.host_value() : int32_t{0},
+                                                sv,
+                                                scalar_is_lhs,
+                                                op,
+                                                true,
+                                                true,
+                                                false,
+                                                stream);
+    }
+    case type_id::INT64: {
+      auto const& ns = static_cast<numeric_scalar<int64_t> const&>(s);
+      if (sv && !ns.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<int64_t>(out,
+                                                col,
+                                                sv ? ns.host_value() : int64_t{0},
+                                                sv,
+                                                scalar_is_lhs,
+                                                op,
+                                                true,
+                                                true,
+                                                false,
+                                                stream);
+    }
+    case type_id::UINT8: {
+      auto const& ns = static_cast<numeric_scalar<uint8_t> const&>(s);
+      if (sv && !ns.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<uint8_t>(out,
+                                                col,
+                                                sv ? ns.host_value() : uint8_t{0},
+                                                sv,
+                                                scalar_is_lhs,
+                                                op,
+                                                true,
+                                                true,
+                                                false,
+                                                stream);
+    }
+    case type_id::UINT16: {
+      auto const& ns = static_cast<numeric_scalar<uint16_t> const&>(s);
+      if (sv && !ns.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<uint16_t>(out,
+                                                 col,
+                                                 sv ? ns.host_value() : uint16_t{0},
+                                                 sv,
+                                                 scalar_is_lhs,
+                                                 op,
+                                                 true,
+                                                 true,
+                                                 false,
+                                                 stream);
+    }
+    case type_id::UINT32: {
+      auto const& ns = static_cast<numeric_scalar<uint32_t> const&>(s);
+      if (sv && !ns.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<uint32_t>(out,
+                                                 col,
+                                                 sv ? ns.host_value() : uint32_t{0},
+                                                 sv,
+                                                 scalar_is_lhs,
+                                                 op,
+                                                 true,
+                                                 true,
+                                                 false,
+                                                 stream);
+    }
+    case type_id::UINT64: {
+      auto const& ns = static_cast<numeric_scalar<uint64_t> const&>(s);
+      if (sv && !ns.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<uint64_t>(out,
+                                                 col,
+                                                 sv ? ns.host_value() : uint64_t{0},
+                                                 sv,
+                                                 scalar_is_lhs,
+                                                 op,
+                                                 true,
+                                                 true,
+                                                 false,
+                                                 stream);
+    }
+    case type_id::FLOAT32: {
+      if (semantics != nan_semantics::DEFAULT && semantics != nan_semantics::UNORDERED &&
+          out.type().id() == type_id::BOOL8) {
+        return false;
+      }
+      auto const& ns = static_cast<numeric_scalar<float> const&>(s);
+      if (sv && !ns.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<float>(
+        out, col, sv ? ns.host_value() : 0.0f, sv, scalar_is_lhs, op, true, true, true, stream);
+    }
+    case type_id::FLOAT64: {
+      if (semantics != nan_semantics::DEFAULT && semantics != nan_semantics::UNORDERED &&
+          out.type().id() == type_id::BOOL8) {
+        return false;
+      }
+      auto const& ns = static_cast<numeric_scalar<double> const&>(s);
+      if (sv && !ns.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<double>(
+        out, col, sv ? ns.host_value() : 0.0, sv, scalar_is_lhs, op, true, true, true, stream);
+    }
+    case type_id::DECIMAL32: {
+      auto const& fp = static_cast<fixed_point_scalar<numeric::decimal32> const&>(s);
+      if (sv && !fp.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<int32_t>(out,
+                                                col,
+                                                sv ? fp.host_value() : int32_t{0},
+                                                sv,
+                                                scalar_is_lhs,
+                                                op,
+                                                true,
+                                                false,
+                                                false,
+                                                stream);
+    }
+    case type_id::DECIMAL64: {
+      auto const& fp = static_cast<fixed_point_scalar<numeric::decimal64> const&>(s);
+      if (sv && !fp.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<int64_t>(out,
+                                                col,
+                                                sv ? fp.host_value() : int64_t{0},
+                                                sv,
+                                                scalar_is_lhs,
+                                                op,
+                                                true,
+                                                false,
+                                                false,
+                                                stream);
+    }
+    case type_id::DECIMAL128: {
+      auto const& fp = static_cast<fixed_point_scalar<numeric::decimal128> const&>(s);
+      if (sv && !fp.has_host_value()) { return false; }
+      return launch_host_scalar_rep_op<__int128_t>(out,
+                                                   col,
+                                                   sv ? fp.host_value() : __int128_t{0},
+                                                   sv,
+                                                   scalar_is_lhs,
+                                                   op,
+                                                   true,
+                                                   false,
+                                                   false,
+                                                   stream);
+    }
+    case type_id::TIMESTAMP_DAYS: {
+      auto const& ts = static_cast<timestamp_scalar<timestamp_D> const&>(s);
+      if (sv && !ts.has_host_value()) { return false; }
+      int32_t const v = sv ? ts.host_value().time_since_epoch().count() : 0;
+      return launch_host_scalar_rep_op<int32_t>(
+        out, col, v, sv, scalar_is_lhs, op, false, false, false, stream);
+    }
+    case type_id::TIMESTAMP_SECONDS: {
+      auto const& ts = static_cast<timestamp_scalar<timestamp_s> const&>(s);
+      if (sv && !ts.has_host_value()) { return false; }
+      int64_t const v = sv ? ts.host_value().time_since_epoch().count() : 0;
+      return launch_host_scalar_rep_op<int64_t>(
+        out, col, v, sv, scalar_is_lhs, op, false, false, false, stream);
+    }
+    case type_id::TIMESTAMP_MILLISECONDS: {
+      auto const& ts = static_cast<timestamp_scalar<timestamp_ms> const&>(s);
+      if (sv && !ts.has_host_value()) { return false; }
+      int64_t const v = sv ? ts.host_value().time_since_epoch().count() : 0;
+      return launch_host_scalar_rep_op<int64_t>(
+        out, col, v, sv, scalar_is_lhs, op, false, false, false, stream);
+    }
+    case type_id::TIMESTAMP_MICROSECONDS: {
+      auto const& ts = static_cast<timestamp_scalar<timestamp_us> const&>(s);
+      if (sv && !ts.has_host_value()) { return false; }
+      int64_t const v = sv ? ts.host_value().time_since_epoch().count() : 0;
+      return launch_host_scalar_rep_op<int64_t>(
+        out, col, v, sv, scalar_is_lhs, op, false, false, false, stream);
+    }
+    case type_id::TIMESTAMP_NANOSECONDS: {
+      auto const& ts = static_cast<timestamp_scalar<timestamp_ns> const&>(s);
+      if (sv && !ts.has_host_value()) { return false; }
+      int64_t const v = sv ? ts.host_value().time_since_epoch().count() : 0;
+      return launch_host_scalar_rep_op<int64_t>(
+        out, col, v, sv, scalar_is_lhs, op, false, false, false, stream);
+    }
+    case type_id::DURATION_DAYS: {
+      auto const& ds = static_cast<duration_scalar<duration_D> const&>(s);
+      if (sv && !ds.has_host_value()) { return false; }
+      int32_t const v = sv ? ds.host_value().count() : 0;
+      return launch_host_scalar_rep_op<int32_t>(
+        out, col, v, sv, scalar_is_lhs, op, false, false, false, stream);
+    }
+    case type_id::DURATION_SECONDS: {
+      auto const& ds = static_cast<duration_scalar<duration_s> const&>(s);
+      if (sv && !ds.has_host_value()) { return false; }
+      int64_t const v = sv ? ds.host_value().count() : 0;
+      return launch_host_scalar_rep_op<int64_t>(
+        out, col, v, sv, scalar_is_lhs, op, false, false, false, stream);
+    }
+    case type_id::DURATION_MILLISECONDS: {
+      auto const& ds = static_cast<duration_scalar<duration_ms> const&>(s);
+      if (sv && !ds.has_host_value()) { return false; }
+      int64_t const v = sv ? ds.host_value().count() : 0;
+      return launch_host_scalar_rep_op<int64_t>(
+        out, col, v, sv, scalar_is_lhs, op, false, false, false, stream);
+    }
+    case type_id::DURATION_MICROSECONDS: {
+      auto const& ds = static_cast<duration_scalar<duration_us> const&>(s);
+      if (sv && !ds.has_host_value()) { return false; }
+      int64_t const v = sv ? ds.host_value().count() : 0;
+      return launch_host_scalar_rep_op<int64_t>(
+        out, col, v, sv, scalar_is_lhs, op, false, false, false, stream);
+    }
+    case type_id::DURATION_NANOSECONDS: {
+      auto const& ds = static_cast<duration_scalar<duration_ns> const&>(s);
+      if (sv && !ds.has_host_value()) { return false; }
+      int64_t const v = sv ? ds.host_value().count() : 0;
+      return launch_host_scalar_rep_op<int64_t>(
+        out, col, v, sv, scalar_is_lhs, op, false, false, false, stream);
+    }
+    default: return false;
+  }
+}
+
+constexpr size_type kMaxInlineStringScalarBytes = 64;
+
+struct inline_string_scalar_cmp_functor {
+  char const* d_chars;
+  void const* d_offsets;
+  data_type offsets_type;
+  bitmask_type const* d_null_mask;
+  size_type col_offset;
+  bool col_nullable;
+  bool scalar_is_lhs;
+  bool scalar_valid;
+  binary_operator op;
+  size_type scalar_len;
+  char scalar_bytes[kMaxInlineStringScalarBytes];
+
+  __device__ bool operator()(size_type i) const
+  {
+    bool const col_valid = !col_nullable || bit_is_set(d_null_mask, i + col_offset);
+    if (op == binary_operator::NULL_EQUALS || op == binary_operator::NULL_NOT_EQUALS) {
+      bool eq = false;
+      if (!col_valid && !scalar_valid) {
+        eq = true;
+      } else if (col_valid && scalar_valid) {
+        auto const itr   = cudf::detail::input_offsetalator(d_offsets, offsets_type);
+        auto const idx   = i + col_offset;
+        auto const start = itr[idx];
+        auto const len   = static_cast<size_type>(itr[idx + 1] - start);
+        if (len == scalar_len) {
+          eq = (cudf::string_view{d_chars + start, len}.compare(scalar_bytes, scalar_len) == 0);
+        }
+      }
+      return (op == binary_operator::NULL_EQUALS) ? eq : !eq;
+    }
+    if (!col_valid || !scalar_valid) { return false; }
+    auto const itr   = cudf::detail::input_offsetalator(d_offsets, offsets_type);
+    auto const idx   = i + col_offset;
+    auto const start = itr[idx];
+    auto const len   = static_cast<size_type>(itr[idx + 1] - start);
+    if (op == binary_operator::EQUAL || op == binary_operator::NOT_EQUAL) {
+      bool const eq = (len == scalar_len) && (cudf::string_view{d_chars + start, len}.compare(
+                                                scalar_bytes, scalar_len) == 0);
+      return (op == binary_operator::EQUAL) ? eq : !eq;
+    }
+    int const cmp_col_vs_scalar =
+      cudf::string_view{d_chars + start, len}.compare(scalar_bytes, scalar_len);
+    int const cmp = scalar_is_lhs ? -cmp_col_vs_scalar : cmp_col_vs_scalar;
+    switch (op) {
+      case binary_operator::LESS: return cmp < 0;
+      case binary_operator::LESS_EQUAL: return cmp <= 0;
+      case binary_operator::GREATER: return cmp > 0;
+      case binary_operator::GREATER_EQUAL: return cmp >= 0;
+      default: return false;
+    }
+  }
+};
+
+bool try_inline_string_scalar_comparison(mutable_column_view& out,
+                                         column_view const& col,
+                                         scalar const& s,
+                                         bool scalar_is_lhs,
+                                         binary_operator op,
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr)
+{
+  if (col.type().id() != type_id::STRING || s.type().id() != type_id::STRING ||
+      out.type().id() != type_id::BOOL8) {
+    return false;
+  }
+  switch (op) {
+    case binary_operator::EQUAL:
+    case binary_operator::NOT_EQUAL:
+    case binary_operator::LESS:
+    case binary_operator::LESS_EQUAL:
+    case binary_operator::GREATER:
+    case binary_operator::GREATER_EQUAL:
+    case binary_operator::NULL_EQUALS:
+    case binary_operator::NULL_NOT_EQUALS: break;
+    default: return false;
+  }
+  if (col.num_children() == 0 || !s.has_host_valid()) { return false; }
+  auto const& str_scalar = static_cast<string_scalar const&>(s);
+  bool const s_valid     = s.host_valid();
+  if (s_valid && !str_scalar.has_host_value()) { return false; }
+  size_type const s_len = s_valid ? static_cast<size_type>(str_scalar.host_value().size()) : 0;
+  if (s_len > kMaxInlineStringScalarBytes) { return false; }
+  auto const offsets_col = col.child(strings_column_view::offsets_column_index);
+  if (offsets_col.offset() != 0) { return false; }
+
+  inline_string_scalar_cmp_functor func{};
+  func.d_chars       = col.head<char>();
+  func.d_offsets     = offsets_col.head();
+  func.offsets_type  = offsets_col.type();
+  func.d_null_mask   = col.null_mask();
+  func.col_offset    = col.offset();
+  func.col_nullable  = col.nullable();
+  func.scalar_is_lhs = scalar_is_lhs;
+  func.scalar_valid  = s_valid;
+  func.op            = op;
+  func.scalar_len    = s_len;
+  if (s_valid && s_len > 0) {
+    std::memcpy(func.scalar_bytes, str_scalar.host_value().data(), s_len);
+  }
+
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
+                    cuda::counting_iterator<size_type>{0},
+                    cuda::counting_iterator<size_type>{out.size()},
+                    out.data<bool>(),
+                    func);
+  return true;
+}
+
 void operator_dispatcher(mutable_column_view& out,
                          column_view const& lhs,
                          column_view const& rhs,
@@ -396,6 +1194,8 @@ void binary_operation(mutable_column_view& out,
                       cuda::stream_ref stream,
                       cudf::memory_resources mr)
 {
+  if (try_host_fixed_width_scalar_binary_op(out, rhs, lhs, true, op, semantics, stream)) { return; }
+  if (try_inline_string_scalar_comparison(out, rhs, lhs, true, op, stream, mr)) { return; }
   auto const temp_mr = mr.get_temporary_mr();
   auto [lhsv, aux]   = scalar_to_column_view(lhs, stream, cudf::memory_resources{temp_mr, temp_mr});
   operator_dispatcher(out, lhsv, rhs, true, false, op, semantics, stream);
@@ -409,6 +1209,10 @@ void binary_operation(mutable_column_view& out,
                       cuda::stream_ref stream,
                       cudf::memory_resources mr)
 {
+  if (try_host_fixed_width_scalar_binary_op(out, lhs, rhs, false, op, semantics, stream)) {
+    return;
+  }
+  if (try_inline_string_scalar_comparison(out, lhs, rhs, false, op, stream, mr)) { return; }
   auto const temp_mr = mr.get_temporary_mr();
   auto [rhsv, aux]   = scalar_to_column_view(rhs, stream, cudf::memory_resources{temp_mr, temp_mr});
   operator_dispatcher(out, lhs, rhsv, false, true, op, semantics, stream);

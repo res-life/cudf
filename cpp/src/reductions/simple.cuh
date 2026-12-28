@@ -119,13 +119,11 @@ std::unique_ptr<scalar> fixed_point_reduction(
     return numeric::scale_type{col.type().scale()};
   }();
 
-  auto const val = static_cast<cudf::scalar_type_t<Type>*>(result.get());
-  auto result_scalar =
-    cudf::make_fixed_point_scalar<DecimalXX>(val->value(stream), scale, stream, mr);
-  result_scalar->set_valid_async(
-    col.null_count() < col.size() && (!init.has_value() || init.value().get().is_valid(stream)),
-    stream);
-  return result_scalar;
+  auto* val = static_cast<cudf::scalar_type_t<Type>*>(result.get());
+  bool const is_valid =
+    col.null_count() < col.size() && (!init.has_value() || init.value().get().is_valid(stream));
+  return std::make_unique<cudf::fixed_point_scalar<DecimalXX>>(
+    std::move(*val).release_device_scalar(), scale, is_valid, stream, mr);
 }
 
 /**

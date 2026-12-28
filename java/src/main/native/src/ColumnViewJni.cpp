@@ -9,6 +9,7 @@
 #include "dtype_utils.hpp"
 #include "jni_utils.hpp"
 #include "maps_column_view.hpp"
+#include "scalar_jni_utils.hpp"
 
 #include <cudf/aggregation.hpp>
 #include <cudf/binaryop.hpp>
@@ -184,6 +185,33 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_replaceNullsScalar(JNIEnv
   JNI_CATCH(env, 0);
 }
 
+JNIEXPORT jlong JNICALL
+Java_ai_rapids_cudf_ColumnView_replaceNullsScalarHost(JNIEnv* env,
+                                                      jclass,
+                                                      jlong j_col,
+                                                      jint scalar_dtype,
+                                                      jint scalar_scale,
+                                                      jboolean scalar_valid,
+                                                      jlong scalar_primitive_bits,
+                                                      jbyteArray scalar_bytes)
+{
+  JNI_NULL_CHECK(env, j_col, "column is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    cudf::column_view col = *reinterpret_cast<cudf::column_view*>(j_col);
+    return cudf::jni::with_host_scalar(
+      env,
+      scalar_dtype,
+      scalar_scale,
+      scalar_valid,
+      scalar_primitive_bits,
+      scalar_bytes,
+      [&](auto const& val) { return release_as_jlong(cudf::replace_nulls(col, val)); });
+  }
+  JNI_CATCH(env, 0);
+}
+
 JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_replaceNullsColumn(JNIEnv* env,
                                                                           jclass,
                                                                           jlong j_col,
@@ -270,6 +298,37 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseVS(
   JNI_CATCH(env, 0);
 }
 
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseVSHost(JNIEnv* env,
+                                                                    jclass,
+                                                                    jlong j_pred_vec,
+                                                                    jlong j_true_vec,
+                                                                    jint false_dtype,
+                                                                    jint false_scale,
+                                                                    jboolean false_valid,
+                                                                    jlong false_primitive_bits,
+                                                                    jbyteArray false_bytes)
+{
+  JNI_NULL_CHECK(env, j_pred_vec, "predicate column is null", 0);
+  JNI_NULL_CHECK(env, j_true_vec, "true column is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto pred_vec = reinterpret_cast<cudf::column_view*>(j_pred_vec);
+    auto true_vec = reinterpret_cast<cudf::column_view*>(j_true_vec);
+    return cudf::jni::with_host_scalar(
+      env,
+      false_dtype,
+      false_scale,
+      false_valid,
+      false_primitive_bits,
+      false_bytes,
+      [&](auto const& false_scalar) {
+        return release_as_jlong(cudf::copy_if_else(*true_vec, false_scalar, *pred_vec));
+      });
+  }
+  JNI_CATCH(env, 0);
+}
+
 JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseSV(
   JNIEnv* env, jclass, jlong j_pred_vec, jlong j_true_scalar, jlong j_false_vec)
 {
@@ -287,6 +346,37 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseSV(
   JNI_CATCH(env, 0);
 }
 
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseSVHost(JNIEnv* env,
+                                                                    jclass,
+                                                                    jlong j_pred_vec,
+                                                                    jint true_dtype,
+                                                                    jint true_scale,
+                                                                    jboolean true_valid,
+                                                                    jlong true_primitive_bits,
+                                                                    jbyteArray true_bytes,
+                                                                    jlong j_false_vec)
+{
+  JNI_NULL_CHECK(env, j_pred_vec, "predicate column is null", 0);
+  JNI_NULL_CHECK(env, j_false_vec, "false column is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto pred_vec  = reinterpret_cast<cudf::column_view*>(j_pred_vec);
+    auto false_vec = reinterpret_cast<cudf::column_view*>(j_false_vec);
+    return cudf::jni::with_host_scalar(
+      env,
+      true_dtype,
+      true_scale,
+      true_valid,
+      true_primitive_bits,
+      true_bytes,
+      [&](auto const& true_scalar) {
+        return release_as_jlong(cudf::copy_if_else(true_scalar, *false_vec, *pred_vec));
+      });
+  }
+  JNI_CATCH(env, 0);
+}
+
 JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseSS(
   JNIEnv* env, jclass, jlong j_pred_vec, jlong j_true_scalar, jlong j_false_scalar)
 {
@@ -300,6 +390,48 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseSS(
     auto true_scalar  = reinterpret_cast<cudf::scalar*>(j_true_scalar);
     auto false_scalar = reinterpret_cast<cudf::scalar*>(j_false_scalar);
     return release_as_jlong(cudf::copy_if_else(*true_scalar, *false_scalar, *pred_vec));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseSSHost(JNIEnv* env,
+                                                                    jclass,
+                                                                    jlong j_pred_vec,
+                                                                    jint true_dtype,
+                                                                    jint true_scale,
+                                                                    jboolean true_valid,
+                                                                    jlong true_primitive_bits,
+                                                                    jbyteArray true_bytes,
+                                                                    jint false_dtype,
+                                                                    jint false_scale,
+                                                                    jboolean false_valid,
+                                                                    jlong false_primitive_bits,
+                                                                    jbyteArray false_bytes)
+{
+  JNI_NULL_CHECK(env, j_pred_vec, "predicate column is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto pred_vec = reinterpret_cast<cudf::column_view*>(j_pred_vec);
+    return cudf::jni::with_host_scalar(
+      env,
+      true_dtype,
+      true_scale,
+      true_valid,
+      true_primitive_bits,
+      true_bytes,
+      [&](auto const& true_scalar) {
+        return cudf::jni::with_host_scalar(
+          env,
+          false_dtype,
+          false_scale,
+          false_valid,
+          false_primitive_bits,
+          false_bytes,
+          [&](auto const& false_scalar) {
+            return release_as_jlong(cudf::copy_if_else(true_scalar, false_scalar, *pred_vec));
+          });
+      });
   }
   JNI_CATCH(env, 0);
 }
@@ -1589,6 +1721,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_transform(JNIEnv* env,
       fragments.push_back({static_cast<cudf::lto_binary_type>(binary_types[i]), modules.back()});
     }
     std::vector<cudf::transform_input> inputs;
+    inputs.reserve(3);
     if (j_indexed) { inputs.emplace_back(cudf::row_index{}); }
     // An empty buffer can have a null address and must still be passed to the UDF.
     if (j_has_user_data) {
@@ -1670,6 +1803,51 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_stringContains(JNIEnv* en
     cudf::strings_column_view strings_column(*column_view);
     cudf::string_scalar* comp_scalar = reinterpret_cast<cudf::string_scalar*>(comp_string);
     return release_as_jlong(cudf::strings::contains(strings_column, *comp_scalar));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_stringStartWithHost(
+  JNIEnv* env, jclass, jlong j_view_handle, jboolean j_valid, jbyteArray j_bytes)
+{
+  JNI_NULL_CHECK(env, j_view_handle, "column is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    cudf::column_view* column_view = reinterpret_cast<cudf::column_view*>(j_view_handle);
+    cudf::strings_column_view strings_column(*column_view);
+    auto comp_scalar = cudf::jni::make_host_string_scalar(env, j_valid, j_bytes);
+    return release_as_jlong(cudf::strings::starts_with(strings_column, comp_scalar));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_stringEndWithHost(
+  JNIEnv* env, jclass, jlong j_view_handle, jboolean j_valid, jbyteArray j_bytes)
+{
+  JNI_NULL_CHECK(env, j_view_handle, "column is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    cudf::column_view* column_view = reinterpret_cast<cudf::column_view*>(j_view_handle);
+    cudf::strings_column_view strings_column(*column_view);
+    auto comp_scalar = cudf::jni::make_host_string_scalar(env, j_valid, j_bytes);
+    return release_as_jlong(cudf::strings::ends_with(strings_column, comp_scalar));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_stringContainsHost(
+  JNIEnv* env, jclass, jlong j_view_handle, jboolean j_valid, jbyteArray j_bytes)
+{
+  JNI_NULL_CHECK(env, j_view_handle, "column is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    cudf::column_view* column_view = reinterpret_cast<cudf::column_view*>(j_view_handle);
+    cudf::strings_column_view strings_column(*column_view);
+    auto comp_scalar = cudf::jni::make_host_string_scalar(env, j_valid, j_bytes);
+    return release_as_jlong(cudf::strings::contains(strings_column, comp_scalar));
   }
   JNI_CATCH(env, 0);
 }
@@ -1854,6 +2032,33 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_binaryOpVS(
     }
 
     return release_as_jlong(cudf::binary_operation(*lhs, *rhs, op, n_data_type));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_binaryOpVSHost(JNIEnv* env,
+                                                                      jclass,
+                                                                      jlong lhs_view,
+                                                                      jint rhs_dtype,
+                                                                      jint rhs_scale,
+                                                                      jboolean rhs_valid,
+                                                                      jlong rhs_primitive_bits,
+                                                                      jbyteArray rhs_bytes,
+                                                                      jint int_op,
+                                                                      jint out_dtype,
+                                                                      jint out_scale)
+{
+  JNI_NULL_CHECK(env, lhs_view, "lhs is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto lhs                    = reinterpret_cast<cudf::column_view*>(lhs_view);
+    cudf::data_type n_data_type = cudf::jni::make_data_type(out_dtype, out_scale);
+    cudf::binary_operator op    = static_cast<cudf::binary_operator>(int_op);
+    return cudf::jni::with_host_scalar(
+      env, rhs_dtype, rhs_scale, rhs_valid, rhs_primitive_bits, rhs_bytes, [&](auto const& rhs) {
+        return release_as_jlong(cudf::binary_operation(*lhs, rhs, op, n_data_type));
+      });
   }
   JNI_CATCH(env, 0);
 }

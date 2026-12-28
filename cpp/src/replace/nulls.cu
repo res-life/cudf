@@ -193,6 +193,12 @@ struct replace_nulls_functor {
   __device__ T operator()(T input, bool is_valid) { return is_valid ? input : *value_it; }
 };
 
+template <typename T>
+struct replace_nulls_value_functor {
+  T value;
+  __device__ T operator()(T input, bool is_valid) const { return is_valid ? input : value; }
+};
+
 /**
  * @brief Functor called by the `type_dispatcher` in order to invoke and instantiate
  *        `replace_nulls` with the appropriate data types.
@@ -210,17 +216,65 @@ struct replace_nulls_scalar_kernel_forwarder {
       input, input.size(), cudf::mask_allocation_policy::NEVER, stream, mr);
     auto output_view = output->mutable_view();
 
-    using ScalarType = cudf::scalar_type_t<col_type>;
-    auto& s1         = static_cast<ScalarType const&>(replacement);
-    auto device_in   = cudf::column_device_view::create(input, stream);
+    auto device_in = cudf::column_device_view::create(input, stream);
 
-    auto func = replace_nulls_functor<col_type>{s1.data()};
-    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
-                      input.data<col_type>(),
-                      input.data<col_type>() + input.size(),
-                      cudf::detail::make_validity_iterator(*device_in),
-                      output_view.data<col_type>(),
-                      func);
+    bool has_host = false;
+    col_type h_value{};
+    if constexpr (std::is_same_v<col_type, int32_t>) {
+      if (replacement.type().id() == cudf::type_id::DECIMAL32) {
+        auto const& s =
+          static_cast<cudf::fixed_point_scalar<numeric::decimal32> const&>(replacement);
+        if (s.has_host_value()) {
+          has_host = true;
+          h_value  = s.host_value();
+        }
+      }
+    } else if constexpr (std::is_same_v<col_type, int64_t>) {
+      if (replacement.type().id() == cudf::type_id::DECIMAL64) {
+        auto const& s =
+          static_cast<cudf::fixed_point_scalar<numeric::decimal64> const&>(replacement);
+        if (s.has_host_value()) {
+          has_host = true;
+          h_value  = s.host_value();
+        }
+      }
+    } else if constexpr (std::is_same_v<col_type, __int128_t>) {
+      if (replacement.type().id() == cudf::type_id::DECIMAL128) {
+        auto const& s =
+          static_cast<cudf::fixed_point_scalar<numeric::decimal128> const&>(replacement);
+        if (s.has_host_value()) {
+          has_host = true;
+          h_value  = s.host_value();
+        }
+      }
+    }
+
+    using ScalarType = cudf::scalar_type_t<col_type>;
+    if (!has_host && !cudf::is_fixed_point(replacement.type())) {
+      auto const& s1 = static_cast<ScalarType const&>(replacement);
+      if (s1.has_host_value()) {
+        has_host = true;
+        h_value  = s1.host_value();
+      }
+    }
+
+    if (has_host) {
+      thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
+                        input.data<col_type>(),
+                        input.data<col_type>() + input.size(),
+                        cudf::detail::make_validity_iterator(*device_in),
+                        output_view.data<col_type>(),
+                        replace_nulls_value_functor<col_type>{h_value});
+    } else {
+      auto& s1  = static_cast<ScalarType const&>(replacement);
+      auto func = replace_nulls_functor<col_type>{s1.data()};
+      thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
+                        input.data<col_type>(),
+                        input.data<col_type>() + input.size(),
+                        cudf::detail::make_validity_iterator(*device_in),
+                        output_view.data<col_type>(),
+                        func);
+    }
     return output;
   }
 
