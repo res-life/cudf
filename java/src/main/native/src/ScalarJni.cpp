@@ -5,6 +5,7 @@
 
 #include "cudf_jni_apis.hpp"
 #include "dtype_utils.hpp"
+#include "scalar_jni_utils.hpp"
 
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -199,14 +200,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeBool8Scalar(JNIEnv* env,
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_numeric_scalar(cudf::data_type(cudf::type_id::BOOL8));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<int8_t>;
-      int8_t val       = value ? 1 : 0;
-      static_cast<ScalarType*>(s.get())->set_value(val);
-    }
+    auto s = std::make_unique<cudf::numeric_scalar<bool>>(static_cast<bool>(value),
+                                                          static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -220,13 +215,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeInt8Scalar(JNIEnv* env,
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_numeric_scalar(cudf::data_type(cudf::type_id::INT8));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<int8_t>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<int8_t>(value));
-    }
+    auto s = std::make_unique<cudf::numeric_scalar<int8_t>>(static_cast<int8_t>(value),
+                                                            static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -240,13 +230,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeUint8Scalar(JNIEnv* env,
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_numeric_scalar(cudf::data_type(cudf::type_id::UINT8));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<uint8_t>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<uint8_t>(value));
-    }
+    auto s = std::make_unique<cudf::numeric_scalar<uint8_t>>(static_cast<uint8_t>(value),
+                                                             static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -260,13 +245,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeInt16Scalar(JNIEnv* env,
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_numeric_scalar(cudf::data_type(cudf::type_id::INT16));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<int16_t>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<int16_t>(value));
-    }
+    auto s = std::make_unique<cudf::numeric_scalar<int16_t>>(static_cast<int16_t>(value),
+                                                             static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -280,13 +260,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeUint16Scalar(JNIEnv* env,
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_numeric_scalar(cudf::data_type(cudf::type_id::UINT16));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<uint16_t>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<uint16_t>(value));
-    }
+    auto s = std::make_unique<cudf::numeric_scalar<uint16_t>>(static_cast<uint16_t>(value),
+                                                              static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -300,13 +275,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeDurationDaysScalar(JNIEnv
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_duration_scalar(cudf::data_type(cudf::type_id::DURATION_DAYS));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<int32_t>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<int32_t>(value));
-    }
+    auto s = std::make_unique<cudf::duration_scalar<cudf::duration_D>>(static_cast<int32_t>(value),
+                                                                       static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -320,13 +290,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeInt32Scalar(JNIEnv* env,
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_numeric_scalar(cudf::data_type(cudf::type_id::INT32));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<int32_t>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<int32_t>(value));
-    }
+    auto s = std::make_unique<cudf::numeric_scalar<int32_t>>(static_cast<int32_t>(value),
+                                                             static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -340,13 +305,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeUint32Scalar(JNIEnv* env,
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_numeric_scalar(cudf::data_type(cudf::type_id::UINT32));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<uint32_t>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<uint32_t>(value));
-    }
+    auto s = std::make_unique<cudf::numeric_scalar<uint32_t>>(static_cast<uint32_t>(value),
+                                                              static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -360,13 +320,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeInt64Scalar(JNIEnv* env,
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_numeric_scalar(cudf::data_type(cudf::type_id::INT64));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<int64_t>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<int64_t>(value));
-    }
+    auto s = std::make_unique<cudf::numeric_scalar<int64_t>>(static_cast<int64_t>(value),
+                                                             static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -380,13 +335,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeUint64Scalar(JNIEnv* env,
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_numeric_scalar(cudf::data_type(cudf::type_id::UINT64));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<uint64_t>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<uint64_t>(value));
-    }
+    auto s = std::make_unique<cudf::numeric_scalar<uint64_t>>(static_cast<uint64_t>(value),
+                                                              static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -400,13 +350,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeFloat32Scalar(JNIEnv* env
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_numeric_scalar(cudf::data_type(cudf::type_id::FLOAT32));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<float>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<float>(value));
-    }
+    auto s = std::make_unique<cudf::numeric_scalar<float>>(static_cast<float>(value),
+                                                           static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -420,13 +365,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeFloat64Scalar(JNIEnv* env
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_numeric_scalar(cudf::data_type(cudf::type_id::FLOAT64));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<double>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<double>(value));
-    }
+    auto s = std::make_unique<cudf::numeric_scalar<double>>(static_cast<double>(value),
+                                                            static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -460,13 +400,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeTimestampDaysScalar(JNIEn
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_timestamp_scalar(cudf::data_type(cudf::type_id::TIMESTAMP_DAYS));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<int32_t>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<int32_t>(value));
-    }
+    auto s = std::make_unique<cudf::timestamp_scalar<cudf::timestamp_D>>(
+      cudf::timestamp_D::duration{static_cast<int32_t>(value)}, static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -478,12 +413,28 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeDurationTimeScalar(
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    auto dtype_id                   = static_cast<cudf::type_id>(jdtype_id);
-    std::unique_ptr<cudf::scalar> s = cudf::make_duration_scalar(cudf::data_type(dtype_id));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<int64_t>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<int64_t>(value));
+    auto const dtype_id = static_cast<cudf::type_id>(jdtype_id);
+    auto const v        = static_cast<int64_t>(value);
+    auto const valid    = static_cast<bool>(is_valid);
+    std::unique_ptr<cudf::scalar> s;
+    switch (dtype_id) {
+      case cudf::type_id::DURATION_SECONDS:
+        s = std::make_unique<cudf::duration_scalar<cudf::duration_s>>(v, valid);
+        break;
+      case cudf::type_id::DURATION_MILLISECONDS:
+        s = std::make_unique<cudf::duration_scalar<cudf::duration_ms>>(v, valid);
+        break;
+      case cudf::type_id::DURATION_MICROSECONDS:
+        s = std::make_unique<cudf::duration_scalar<cudf::duration_us>>(v, valid);
+        break;
+      case cudf::type_id::DURATION_NANOSECONDS:
+        s = std::make_unique<cudf::duration_scalar<cudf::duration_ns>>(v, valid);
+        break;
+      default:
+        s = cudf::make_duration_scalar(cudf::data_type(dtype_id));
+        s->set_valid_async(is_valid);
+        if (is_valid) { static_cast<cudf::scalar_type_t<int64_t>*>(s.get())->set_value(v); }
+        break;
     }
     return reinterpret_cast<jlong>(s.release());
   }
@@ -496,12 +447,32 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeTimestampTimeScalar(
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    auto dtype_id                   = static_cast<cudf::type_id>(jdtype_id);
-    std::unique_ptr<cudf::scalar> s = cudf::make_timestamp_scalar(cudf::data_type(dtype_id));
-    s->set_valid_async(is_valid);
-    if (is_valid) {
-      using ScalarType = cudf::scalar_type_t<int64_t>;
-      static_cast<ScalarType*>(s.get())->set_value(static_cast<int64_t>(value));
+    auto const dtype_id = static_cast<cudf::type_id>(jdtype_id);
+    auto const v        = static_cast<int64_t>(value);
+    auto const valid    = static_cast<bool>(is_valid);
+    std::unique_ptr<cudf::scalar> s;
+    switch (dtype_id) {
+      case cudf::type_id::TIMESTAMP_SECONDS:
+        s = std::make_unique<cudf::timestamp_scalar<cudf::timestamp_s>>(
+          cudf::timestamp_s::duration{v}, valid);
+        break;
+      case cudf::type_id::TIMESTAMP_MILLISECONDS:
+        s = std::make_unique<cudf::timestamp_scalar<cudf::timestamp_ms>>(
+          cudf::timestamp_ms::duration{v}, valid);
+        break;
+      case cudf::type_id::TIMESTAMP_MICROSECONDS:
+        s = std::make_unique<cudf::timestamp_scalar<cudf::timestamp_us>>(
+          cudf::timestamp_us::duration{v}, valid);
+        break;
+      case cudf::type_id::TIMESTAMP_NANOSECONDS:
+        s = std::make_unique<cudf::timestamp_scalar<cudf::timestamp_ns>>(
+          cudf::timestamp_ns::duration{v}, valid);
+        break;
+      default:
+        s = cudf::make_timestamp_scalar(cudf::data_type(dtype_id));
+        s->set_valid_async(is_valid);
+        if (is_valid) { static_cast<cudf::scalar_type_t<int64_t>*>(s.get())->set_value(v); }
+        break;
     }
     return reinterpret_cast<jlong>(s.release());
   }
@@ -516,9 +487,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeDecimal32Scalar(
     cudf::jni::auto_set_device(env);
     auto const value_ = static_cast<int32_t>(value);
     auto const scale_ = numeric::scale_type{static_cast<int32_t>(scale)};
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_fixed_point_scalar<numeric::decimal32>(value_, scale_);
-    s->set_valid_async(is_valid);
+    auto s            = std::make_unique<cudf::fixed_point_scalar<numeric::decimal32>>(
+      value_, scale_, static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -532,9 +502,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeDecimal64Scalar(
     cudf::jni::auto_set_device(env);
     auto const value_ = static_cast<int64_t>(value);
     auto const scale_ = numeric::scale_type{static_cast<int32_t>(scale)};
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_fixed_point_scalar<numeric::decimal64>(value_, scale_);
-    s->set_valid_async(is_valid);
+    auto s            = std::make_unique<cudf::fixed_point_scalar<numeric::decimal64>>(
+      value_, scale_, static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -548,10 +517,12 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_makeDecimal128Scalar(
     cudf::jni::auto_set_device(env);
     auto const scale_ = numeric::scale_type{static_cast<int32_t>(scale)};
     cudf::jni::native_jbyteArray jbytes{env, value};
-    auto const value_ = reinterpret_cast<__int128_t*>(jbytes.data());
-    std::unique_ptr<cudf::scalar> s =
-      cudf::make_fixed_point_scalar<numeric::decimal128>(*value_, scale_);
-    s->set_valid_async(is_valid);
+    __int128_t value_{};
+    if (is_valid && static_cast<std::size_t>(jbytes.size()) >= sizeof(value_)) {
+      std::memcpy(&value_, jbytes.data(), sizeof(value_));
+    }
+    auto s = std::make_unique<cudf::fixed_point_scalar<numeric::decimal128>>(
+      value_, scale_, static_cast<bool>(is_valid));
     return reinterpret_cast<jlong>(s.release());
   }
   JNI_CATCH(env, 0);
@@ -595,6 +566,33 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_binaryOpSV(
     }
 
     return release_as_jlong(cudf::binary_operation(*lhs, *rhs, op, n_data_type));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_binaryOpSVHost(JNIEnv* env,
+                                                                  jclass,
+                                                                  jint lhs_dtype,
+                                                                  jint lhs_scale,
+                                                                  jboolean lhs_valid,
+                                                                  jlong lhs_primitive_bits,
+                                                                  jbyteArray lhs_bytes,
+                                                                  jlong rhs_view,
+                                                                  jint int_op,
+                                                                  jint out_dtype,
+                                                                  jint out_scale)
+{
+  JNI_NULL_CHECK(env, rhs_view, "rhs is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto rhs                    = reinterpret_cast<cudf::column_view*>(rhs_view);
+    cudf::data_type n_data_type = cudf::jni::make_data_type(out_dtype, out_scale);
+    cudf::binary_operator op    = static_cast<cudf::binary_operator>(int_op);
+    return cudf::jni::with_host_scalar(
+      env, lhs_dtype, lhs_scale, lhs_valid, lhs_primitive_bits, lhs_bytes, [&](auto const& lhs) {
+        return release_as_jlong(cudf::binary_operation(lhs, *rhs, op, n_data_type));
+      });
   }
   JNI_CATCH(env, 0);
 }

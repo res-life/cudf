@@ -9,10 +9,15 @@
 #include <cudf/detail/gather.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/scatter.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
+#include <cudf/detail/valid_if.cuh>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/detail/copy_if_else.cuh>
+#include <cudf/strings/detail/inline_string_scalar.cuh>
+#include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -23,10 +28,12 @@
 #include <rmm/device_uvector.hpp>
 
 #include <cuda/buffer>
+#include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/concepts>
 #include <cuda/std/iterator>
 #include <cuda/stream>
+#include <thrust/for_each.h>
 
 #include <stdexcept>
 
@@ -90,6 +97,91 @@ struct copy_if_else_functor_impl<T> {
   }
 };
 
+struct inline_string_col_source {
+  column_device_view d_col;
+  bool nullable;
+  __device__ bool is_valid(size_type i) const noexcept
+  {
+    return !nullable || d_col.is_valid_nocheck(i);
+  }
+  __device__ string_view element(size_type i) const noexcept
+  {
+    return d_col.element<string_view>(i);
+  }
+};
+
+struct inline_string_scalar_source {
+  strings::detail::inline_string_scalar str;
+  bool valid;
+  __device__ bool is_valid(size_type) const noexcept { return valid; }
+  __device__ string_view element(size_type) const noexcept { return str.view(); }
+};
+
+inline bool try_make_inline_string_source(scalar const& s,
+                                          cuda::stream_ref stream,
+                                          inline_string_scalar_source& out)
+{
+  auto const& ss = static_cast<string_scalar const&>(s);
+  bool const v   = ss.is_valid(stream);
+  out.valid      = v;
+  if (!v) {
+    out.str.size = 0;
+    return true;
+  }
+  return strings::detail::try_make_inline_string_scalar(ss, out.str);
+}
+
+template <typename LhsSrc, typename RhsSrc, typename Filter>
+std::unique_ptr<column> inline_string_copy_if_else(LhsSrc lhs,
+                                                   RhsSrc rhs,
+                                                   size_type size,
+                                                   bool has_nulls,
+                                                   Filter filter,
+                                                   cuda::stream_ref stream,
+                                                   cudf::memory_resources mr)
+{
+  cuda::device_buffer<bitmask_type> null_mask{stream, mr.get_output_mr()};
+  size_type null_count = 0;
+  if (has_nulls) {
+    auto [mask, nc] = cudf::detail::valid_if(
+      cuda::counting_iterator<size_type>{0},
+      cuda::counting_iterator<size_type>{size},
+      [lhs, rhs, filter] __device__(size_type i) {
+        return filter(i) ? lhs.is_valid(i) : rhs.is_valid(i);
+      },
+      stream,
+      mr);
+    null_mask  = std::move(mask);
+    null_count = nc;
+  }
+
+  auto offsets_iter = cudf::detail::make_counting_transform_iterator(
+    0, cuda::proclaim_return_type<size_type>([lhs, rhs, filter] __device__(size_type i) {
+      if (filter(i)) { return lhs.is_valid(i) ? lhs.element(i).size_bytes() : 0; }
+      return rhs.is_valid(i) ? rhs.element(i).size_bytes() : 0;
+    }));
+  auto [offsets_column, bytes] =
+    strings::detail::make_offsets_child_column(offsets_iter, offsets_iter + size, stream, mr);
+  auto d_offsets = cudf::detail::offsetalator_factory::make_input_iterator(offsets_column->view());
+
+  cuda::device_buffer<char> chars(stream, mr.get_output_mr(), bytes, cuda::no_init);
+  auto d_chars = chars.data();
+  thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
+                     cuda::counting_iterator<size_type>{0},
+                     size,
+                     [lhs, rhs, filter, d_offsets, d_chars] __device__(size_type i) {
+                       bool const pick_lhs = filter(i);
+                       bool const valid    = pick_lhs ? lhs.is_valid(i) : rhs.is_valid(i);
+                       if (valid) {
+                         auto const s = pick_lhs ? lhs.element(i) : rhs.element(i);
+                         memcpy(d_chars + d_offsets[i], s.data(), s.size_bytes());
+                       }
+                     });
+
+  return make_strings_column(
+    size, std::move(offsets_column), std::move(chars), null_count, std::move(null_mask));
+}
+
 /**
  * @brief Specialization of copy_if_else_functor for string_views.
  */
@@ -106,6 +198,40 @@ struct copy_if_else_functor_impl<string_view> {
                                      cudf::memory_resources mr)
   {
     using T = string_view;
+
+    if constexpr (std::is_same_v<Left, scalar> && std::is_same_v<Right, column_view>) {
+      inline_string_scalar_source lhs_src{};
+      if (try_make_inline_string_source(lhs_h, stream, lhs_src)) {
+        auto p_rhs = column_device_view::create(rhs_h, stream, mr.as_temporary());
+        return inline_string_copy_if_else(lhs_src,
+                                          inline_string_col_source{*p_rhs, right_nullable},
+                                          size,
+                                          left_nullable || right_nullable,
+                                          filter,
+                                          stream,
+                                          mr);
+      }
+    } else if constexpr (std::is_same_v<Left, column_view> && std::is_same_v<Right, scalar>) {
+      inline_string_scalar_source rhs_src{};
+      if (try_make_inline_string_source(rhs_h, stream, rhs_src)) {
+        auto p_lhs = column_device_view::create(lhs_h, stream, mr.as_temporary());
+        return inline_string_copy_if_else(inline_string_col_source{*p_lhs, left_nullable},
+                                          rhs_src,
+                                          size,
+                                          left_nullable || right_nullable,
+                                          filter,
+                                          stream,
+                                          mr);
+      }
+    } else if constexpr (std::is_same_v<Left, scalar> && std::is_same_v<Right, scalar>) {
+      inline_string_scalar_source lhs_src{};
+      inline_string_scalar_source rhs_src{};
+      if (try_make_inline_string_source(lhs_h, stream, lhs_src) &&
+          try_make_inline_string_source(rhs_h, stream, rhs_src)) {
+        return inline_string_copy_if_else(
+          lhs_src, rhs_src, size, left_nullable || right_nullable, filter, stream, mr);
+      }
+    }
 
     auto p_lhs      = get_iterable_device_view{}(lhs_h, stream);
     auto p_rhs      = get_iterable_device_view{}(rhs_h, stream);

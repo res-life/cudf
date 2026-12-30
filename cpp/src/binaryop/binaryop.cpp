@@ -79,8 +79,12 @@ std::pair<cuda::device_buffer<cudf::bitmask_type>, size_type> scalar_col_valid_m
   if (not s.is_valid(stream)) {
     return std::pair(cudf::detail::create_null_mask(col.size(), mask_state::ALL_NULL, stream, mr),
                      col.size());
-  } else if (s.is_valid(stream) and col.nullable()) {
-    return std::pair(cudf::detail::copy_bitmask(col, stream, mr), col.null_count());
+  } else if (col.nullable()) {
+    auto const nc = col.null_count();
+    if (nc == 0) {
+      return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr), 0);
+    }
+    return std::pair(cudf::detail::copy_bitmask(col, stream, mr), nc);
   } else {
     return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr), 0);
   }
@@ -220,11 +224,21 @@ std::unique_ptr<column> binary_operation(LhsType const& lhs,
   if constexpr (std::is_same_v<RhsType, column_view>)
     if (rhs.is_empty()) return out;
 
+  if (!binops::is_null_dependent(op)) {
+    if constexpr (std::is_same_v<LhsType, scalar>) {
+      if (!lhs.is_valid(stream)) { return out; }
+    }
+    if constexpr (std::is_same_v<RhsType, scalar>) {
+      if (!rhs.is_valid(stream)) { return out; }
+    }
+  }
+
   auto out_view = out->mutable_view();
   cudf::binops::compiled::binary_operation(
     out_view, lhs, rhs, op, semantics, stream, cudf::memory_resources{temp_mr, temp_mr});
-  // TODO: consider having the binary_operation count nulls instead
-  out->set_null_count(cudf::detail::null_count(out_view.null_mask(), 0, out->size(), stream));
+  if (binops::is_null_dependent(op) && out->nullable()) {
+    out->set_null_count(cudf::detail::null_count(out_view.null_mask(), 0, out->size(), stream));
+  }
   return out;
 }
 }  // namespace compiled
@@ -260,7 +274,11 @@ std::unique_ptr<column> make_fixed_width_column_for_output(scalar const& lhs,
                                                            cudf::memory_resources mr)
 {
   if (binops::is_null_dependent(op)) {
-    return make_fixed_width_column(output_type, rhs.size(), mask_state::ALL_VALID, stream, mr);
+    bool const cannot_have_nulls =
+      (op == binary_operator::NULL_EQUALS || op == binary_operator::NULL_NOT_EQUALS) ||
+      (!rhs.has_nulls() && lhs.is_valid(stream));
+    auto const state = cannot_have_nulls ? mask_state::UNALLOCATED : mask_state::ALL_VALID;
+    return make_fixed_width_column(output_type, rhs.size(), state, stream, mr);
   } else {
     auto [new_mask, new_null_count] = binops::scalar_col_valid_mask_and(rhs, lhs, stream, mr);
     return make_fixed_width_column(
@@ -287,7 +305,11 @@ std::unique_ptr<column> make_fixed_width_column_for_output(column_view const& lh
                                                            cudf::memory_resources mr)
 {
   if (binops::is_null_dependent(op)) {
-    return make_fixed_width_column(output_type, lhs.size(), mask_state::ALL_VALID, stream, mr);
+    bool const cannot_have_nulls =
+      (op == binary_operator::NULL_EQUALS || op == binary_operator::NULL_NOT_EQUALS) ||
+      (!lhs.has_nulls() && rhs.is_valid(stream));
+    auto const state = cannot_have_nulls ? mask_state::UNALLOCATED : mask_state::ALL_VALID;
+    return make_fixed_width_column(output_type, lhs.size(), state, stream, mr);
   } else {
     auto [new_mask, new_null_count] = binops::scalar_col_valid_mask_and(lhs, rhs, stream, mr);
     return make_fixed_width_column(

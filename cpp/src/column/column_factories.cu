@@ -12,12 +12,16 @@
 #include <cudf/dictionary/dictionary_factories.hpp>
 #include <cudf/lists/detail/lists_column_factories.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/strings/detail/inline_string_scalar.cuh>
 #include <cudf/strings/detail/strings_column_factories.cuh>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/buffer>
 #include <cuda/iterator>
+#include <thrust/tabulate.h>
 #include <thrust/uninitialized_fill.h>
+
+#include <limits>
 
 namespace cudf {
 
@@ -42,6 +46,25 @@ struct column_from_scalar_dispatch {
   }
 };
 
+struct fill_inline_string_chars_fn {
+  char* d_chars;
+  strings::detail::inline_string_scalar str;
+
+  __device__ void operator()(size_type idx) const
+  {
+    auto const len = str.size;
+    char* dst      = d_chars + static_cast<int64_t>(idx) * len;
+    for (size_type j = 0; j < len; ++j) {
+      dst[j] = str.bytes[j];
+    }
+  }
+};
+
+struct inline_string_offset_fn {
+  size_type len;
+  __device__ size_type operator()(size_type idx) const { return idx * len; }
+};
+
 template <>
 std::unique_ptr<cudf::column> column_from_scalar_dispatch::operator()<cudf::string_view>(
   scalar const& value, size_type size, cuda::stream_ref stream, cudf::memory_resources mr) const
@@ -58,7 +81,34 @@ std::unique_ptr<cudf::column> column_from_scalar_dispatch::operator()<cudf::stri
       cudf::detail::create_null_mask(size, mask_state::ALL_NULL, stream, mr));
   }
 
-  auto& ss         = static_cast<scalar_type_t<cudf::string_view> const&>(value);
+  auto& ss = static_cast<scalar_type_t<cudf::string_view> const&>(value);
+  strings::detail::inline_string_scalar h_str{};
+  if (strings::detail::try_make_inline_string_scalar(ss, h_str)) {
+    int64_t const total_bytes = static_cast<int64_t>(size) * static_cast<int64_t>(h_str.size);
+    if (total_bytes <= static_cast<int64_t>(std::numeric_limits<size_type>::max())) {
+      auto offsets = make_numeric_column(
+        data_type{type_id::INT32}, size + 1, mask_state::UNALLOCATED, stream, mr);
+      auto d_offsets = offsets->mutable_view().data<size_type>();
+      thrust::tabulate(cudf::detail::exec_policy_nosync(stream, mr),
+                       d_offsets,
+                       d_offsets + size + 1,
+                       inline_string_offset_fn{h_str.size});
+      cuda::device_buffer<char> chars(
+        stream, mr.get_output_mr(), static_cast<std::size_t>(total_bytes), cuda::no_init);
+      if (h_str.size > 0) {
+        thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
+                           cuda::counting_iterator<size_type>{0},
+                           size,
+                           fill_inline_string_chars_fn{chars.data(), h_str});
+      }
+      return make_strings_column(size,
+                                 std::move(offsets),
+                                 std::move(chars),
+                                 0,
+                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+    }
+  }
+
   auto const d_str = ss.value(stream);  // no actual data is copied
 
   // fill the column with the scalar

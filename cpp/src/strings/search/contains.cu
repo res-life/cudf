@@ -12,6 +12,7 @@
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
+#include <cudf/strings/detail/inline_string_scalar.cuh>
 #include <cudf/strings/find.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/strings/strings_column_view.hpp>
@@ -141,14 +142,22 @@ CUDF_HOST_DEVICE constexpr int lrb_threads_per_row(int bin)
 static_assert(LRB_DIRECT_MAX_BYTES == 64 && lrb_threads_per_row(7) == 8,
               "lrb_search_kernel must dispatch every tile size lrb_threads_per_row() returns");
 
+__device__ __forceinline__ string_view target_to_view(string_view const& v) noexcept { return v; }
+__device__ __forceinline__ string_view target_to_view(inline_string_scalar const& v) noexcept
+{
+  return v.view();
+}
+
 /**
  * @brief Pass 1: per-bin row counts; rows in bin 0 are resolved (false) here.
  */
+template <typename TargetProvider>
 CUDF_KERNEL void lrb_histogram_kernel(column_device_view const d_strings,
-                                      string_view const d_target,
+                                      TargetProvider const target_provider,
                                       bool* d_results,
                                       size_type* d_hist)
 {
+  auto const d_target     = target_to_view(target_provider);
   auto const target_bytes = d_target.size_bytes();
   __shared__ size_type s_hist[LRB_NUM_BINS];
   if (threadIdx.x < LRB_NUM_BINS) { s_hist[threadIdx.x] = 0; }
@@ -331,15 +340,17 @@ __device__ __forceinline__ void lrb_search_row(
  * of one row for rows longer than a chunk. Task counts are 64-bit because chunk tasks can exceed
  * the row count.
  */
+template <typename TargetProvider>
 CUDF_KERNEL void lrb_search_kernel(column_device_view const d_strings,
-                                   string_view const d_target,
+                                   TargetProvider const target_provider,
                                    bool* d_results,
                                    size_type const* d_hist,
                                    size_type const* d_sorted)
 {
-  namespace cg    = cooperative_groups;
-  auto const warp = cg::tiled_partition<cudf::detail::warp_size>(cg::this_thread_block());
-  auto const lane = static_cast<int>(warp.thread_rank());
+  auto const d_target = target_to_view(target_provider);
+  namespace cg        = cooperative_groups;
+  auto const warp     = cg::tiled_partition<cudf::detail::warp_size>(cg::this_thread_block());
+  auto const lane     = static_cast<int>(warp.thread_rank());
 
   // Schedule table, one bin per lane: task counts and their prefix sums live in registers.
   auto const bin_count = d_hist[lane];
@@ -412,7 +423,6 @@ std::unique_ptr<column> contains(strings_column_view const& input,
   auto const num_rows = input.size();
   if (num_rows == 0) { return make_empty_column(type_id::BOOL8); }
   CUDF_EXPECTS(target.is_valid(stream), "Parameter target must be valid.");
-  auto const d_target = string_view(target.data(), target.size());
 
   auto results   = make_numeric_column(data_type{type_id::BOOL8},
                                      num_rows,
@@ -421,7 +431,7 @@ std::unique_ptr<column> contains(strings_column_view const& input,
                                      stream,
                                      mr);
   auto d_results = results->mutable_view().data<bool>();
-  if (d_target.empty()) {
+  if (target.size() == 0) {
     thrust::fill(
       cudf::detail::exec_policy_nosync(stream, mr), d_results, d_results + num_rows, true);
     results->set_null_count(input.null_count());
@@ -439,6 +449,29 @@ std::unique_ptr<column> contains(strings_column_view const& input,
   auto const row_blocks  = cudf::detail::div_rounding_up_safe<int64_t>(num_rows, LRB_BLOCK_SIZE);
   auto const stride_grid = static_cast<int>(std::min<int64_t>(row_blocks, num_sms * 8));
 
+  inline_string_scalar h_target{};
+  if (try_make_inline_string_scalar(target, h_target)) {
+    lrb_histogram_kernel<<<static_cast<int>(row_blocks), LRB_BLOCK_SIZE, 0, stream.get()>>>(
+      *d_strings, h_target, d_results, hist.data());
+    CUDF_CUDA_TRY(cudaGetLastError());
+
+    lrb_scatter_kernel<<<stride_grid, LRB_BLOCK_SIZE, 0, stream.get()>>>(
+      *d_strings, h_target.size, d_results, hist.data(), sorted.data());
+    CUDF_CUDA_TRY(cudaGetLastError());
+
+    auto const search_grid = static_cast<int>(std::max<thread_index_type>(
+      1,
+      cudf::detail::max_resident_blocks(lrb_search_kernel<inline_string_scalar>, LRB_BLOCK_SIZE)));
+    lrb_search_kernel<<<search_grid, LRB_BLOCK_SIZE, 0, stream.get()>>>(
+      *d_strings, h_target, d_results, hist.data(), sorted.data());
+    CUDF_CUDA_TRY(cudaGetLastError());
+
+    results->set_null_count(input.null_count());
+    return results;
+  }
+
+  auto const d_target = string_view(target.data(), target.size());
+
   // enough blocks for one row per thread, so the kernel's grid-stride loop runs once: the direct
   // search in this pass is the whole job for short-string columns and benefits from maximal
   // parallelism
@@ -454,7 +487,7 @@ std::unique_ptr<column> contains(strings_column_view const& input,
   // count (rows plus chunks of long rows) is only known on the device. Idle warps cost a few
   // microseconds at most.
   auto const search_grid = static_cast<int>(std::max<thread_index_type>(
-    1, cudf::detail::max_resident_blocks(lrb_search_kernel, LRB_BLOCK_SIZE)));
+    1, cudf::detail::max_resident_blocks(lrb_search_kernel<string_view>, LRB_BLOCK_SIZE)));
   lrb_search_kernel<<<search_grid, LRB_BLOCK_SIZE, 0, stream.get()>>>(
     *d_strings, d_target, d_results, hist.data(), sorted.data());
   CUDF_CUDA_TRY(cudaGetLastError());

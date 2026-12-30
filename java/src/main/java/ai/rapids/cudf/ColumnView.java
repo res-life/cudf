@@ -540,6 +540,12 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return - ColumnVector with nulls replaced by scalar
    */
   public final ColumnVector replaceNulls(Scalar scalar) {
+    if (scalar.isHostBackedOpen()) {
+      DType st = scalar.getType();
+      return new ColumnVector(replaceNullsScalarHost(getNativeView(), st.typeId.getNativeId(),
+          st.getScale(), scalar.getHostValid(), scalar.getHostPrimitiveBits(),
+          scalar.getHostBytes()));
+    }
     return new ColumnVector(replaceNullsScalar(getNativeView(), scalar.getScalarHandle()));
   }
 
@@ -594,7 +600,15 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     if (!type.equals(DType.BOOL8)) {
       throw new IllegalArgumentException("Cannot select with a predicate vector of type " + type);
     }
-    long result = ifElseVS(getNativeView(), trueValues.getNativeView(), falseValue.getScalarHandle());
+    long result;
+    if (falseValue.isHostBackedOpen()) {
+      DType ft = falseValue.getType();
+      result = ifElseVSHost(getNativeView(), trueValues.getNativeView(), ft.typeId.getNativeId(),
+          ft.getScale(), falseValue.getHostValid(), falseValue.getHostPrimitiveBits(),
+          falseValue.getHostBytes());
+    } else {
+      result = ifElseVS(getNativeView(), trueValues.getNativeView(), falseValue.getScalarHandle());
+    }
     return new ColumnVector(result);
   }
 
@@ -614,7 +628,15 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     if (!type.equals(DType.BOOL8)) {
       throw new IllegalArgumentException("Cannot select with a predicate vector of type " + type);
     }
-    long result = ifElseSV(getNativeView(), trueValue.getScalarHandle(), falseValues.getNativeView());
+    long result;
+    if (trueValue.isHostBackedOpen()) {
+      DType tt = trueValue.getType();
+      result = ifElseSVHost(getNativeView(), tt.typeId.getNativeId(), tt.getScale(),
+          trueValue.getHostValid(), trueValue.getHostPrimitiveBits(), trueValue.getHostBytes(),
+          falseValues.getNativeView());
+    } else {
+      result = ifElseSV(getNativeView(), trueValue.getScalarHandle(), falseValues.getNativeView());
+    }
     return new ColumnVector(result);
   }
 
@@ -632,7 +654,17 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     if (!type.equals(DType.BOOL8)) {
       throw new IllegalArgumentException("Cannot select with a predicate vector of type " + type);
     }
-    long result = ifElseSS(getNativeView(), trueValue.getScalarHandle(), falseValue.getScalarHandle());
+    long result;
+    if (trueValue.isHostBackedOpen() && falseValue.isHostBackedOpen()) {
+      DType tt = trueValue.getType();
+      DType ft = falseValue.getType();
+      result = ifElseSSHost(getNativeView(), tt.typeId.getNativeId(), tt.getScale(),
+          trueValue.getHostValid(), trueValue.getHostPrimitiveBits(), trueValue.getHostBytes(),
+          ft.typeId.getNativeId(), ft.getScale(), falseValue.getHostValid(),
+          falseValue.getHostPrimitiveBits(), falseValue.getHostBytes());
+    } else {
+      result = ifElseSS(getNativeView(), trueValue.getScalarHandle(), falseValue.getScalarHandle());
+    }
     return new ColumnVector(result);
   }
 
@@ -1409,6 +1441,12 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   }
 
   static long binaryOp(ColumnView lhs, Scalar rhs, BinaryOp op, DType outputType) {
+    if (rhs.isHostBackedOpen()) {
+      DType rt = rhs.getType();
+      return binaryOpVSHost(lhs.getNativeView(), rt.typeId.getNativeId(), rt.getScale(),
+          rhs.getHostValid(), rhs.getHostPrimitiveBits(), rhs.getHostBytes(),
+          op.nativeId, outputType.typeId.getNativeId(), outputType.getScale());
+    }
     return binaryOpVS(lhs.getNativeView(), rhs.getScalarHandle(),
         op.nativeId, outputType.typeId.getNativeId(), outputType.getScale());
   }
@@ -3704,6 +3742,10 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     assert type.equals(DType.STRING) : "column type must be a String";
     assert pattern != null : "pattern scalar may not be null";
     assert pattern.getType().equals(DType.STRING) : "pattern scalar must be a string scalar";
+    if (pattern.isHostBackedOpen()) {
+      return new ColumnVector(stringStartWithHost(
+          getNativeView(), pattern.getHostValid(), pattern.getHostBytes()));
+    }
     return new ColumnVector(stringStartWith(getNativeView(), pattern.getScalarHandle()));
   }
 
@@ -3717,6 +3759,10 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     assert type.equals(DType.STRING) : "column type must be a String";
     assert pattern != null : "pattern scalar may not be null";
     assert pattern.getType().equals(DType.STRING) : "pattern scalar must be a string scalar";
+    if (pattern.isHostBackedOpen()) {
+      return new ColumnVector(stringEndWithHost(
+          getNativeView(), pattern.getHostValid(), pattern.getHostBytes()));
+    }
     return new ColumnVector(stringEndWith(getNativeView(), pattern.getScalarHandle()));
   }
 
@@ -3803,6 +3849,10 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     assert type.equals(DType.STRING) : "column type must be a String";
     assert compString != null : "compString scalar may not be null";
     assert compString.getType().equals(DType.STRING) : "compString scalar must be a string scalar";
+    if (compString.isHostBackedOpen()) {
+      return new ColumnVector(stringContainsHost(
+          getNativeView(), compString.getHostValid(), compString.getHostBytes()));
+    }
     return new ColumnVector(stringContains(getNativeView(), compString.getScalarHandle()));
   }
 
@@ -4970,6 +5020,15 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    */
   private static native long stringContains(long cudfViewHandle, long compString) throws CudfException;
 
+  private static native long stringStartWithHost(
+      long cudfViewHandle, boolean valid, byte[] bytes) throws CudfException;
+
+  private static native long stringEndWithHost(
+      long cudfViewHandle, boolean valid, byte[] bytes) throws CudfException;
+
+  private static native long stringContainsHost(
+      long cudfViewHandle, boolean valid, byte[] bytes) throws CudfException;
+
   /**
    * Row-aligned substring contains: row {@code i} searches for {@code targets[i]} in {@code input[i]}.
    */
@@ -5058,6 +5117,9 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   private static native long pad(long nativeHandle, int width, int side, String fillChar);
 
   private static native long binaryOpVS(long lhs, long rhs, int op, int dtype, int scale);
+
+  private static native long binaryOpVSHost(long lhs, int rhsDtype, int rhsScale, boolean rhsValid,
+      long rhsPrimitiveBits, byte[] rhsBytes, int op, int outDtype, int outScale);
 
   private static native long binaryOpVV(long lhs, long rhs, int op, int dtype, int scale);
 
@@ -5193,6 +5255,9 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   private static native long replaceNullsScalar(long viewHandle, long scalarHandle) throws CudfException;
 
+  private static native long replaceNullsScalarHost(long viewHandle, int scalarDtype, int scalarScale,
+      boolean scalarValid, long scalarPrimitiveBits, byte[] scalarBytes) throws CudfException;
+
   private static native long replaceNullsColumn(long viewHandle, long replaceViewHandle) throws CudfException;
 
   private static native long replaceNullsPolicy(long nativeView, boolean isPreceding) throws CudfException;
@@ -5201,9 +5266,19 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   private static native long ifElseVS(long predVec, long trueVec, long falseScalar) throws CudfException;
 
+  private static native long ifElseVSHost(long predVec, long trueVec, int falseDtype, int falseScale,
+      boolean falseValid, long falsePrimitiveBits, byte[] falseBytes) throws CudfException;
+
   private static native long ifElseSV(long predVec, long trueScalar, long falseVec) throws CudfException;
 
+  private static native long ifElseSVHost(long predVec, int trueDtype, int trueScale,
+      boolean trueValid, long truePrimitiveBits, byte[] trueBytes, long falseVec) throws CudfException;
+
   private static native long ifElseSS(long predVec, long trueScalar, long falseScalar) throws CudfException;
+
+  private static native long ifElseSSHost(long predVec, int trueDtype, int trueScale,
+      boolean trueValid, long truePrimitiveBits, byte[] trueBytes, int falseDtype, int falseScale,
+      boolean falseValid, long falsePrimitiveBits, byte[] falseBytes) throws CudfException;
 
   private static native long reduce(long viewHandle, long aggregation, int dtype, int scale) throws CudfException;
 

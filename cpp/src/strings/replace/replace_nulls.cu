@@ -8,6 +8,7 @@
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
+#include <cudf/strings/detail/inline_string_scalar.cuh>
 #include <cudf/strings/detail/replace.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/utilities.cuh>
@@ -38,10 +39,44 @@ std::unique_ptr<column> replace_nulls(strings_column_view const& input,
   if (strings_count == 0) { return make_empty_column(type_id::STRING); }
   CUDF_EXPECTS(repl.is_valid(stream), "Parameter repl must be valid.");
 
-  string_view d_repl(repl.data(), repl.size());
-
   auto strings_column = column_device_view::create(input.parent(), stream, mr.as_temporary());
   auto d_strings      = *strings_column;
+
+  inline_string_scalar h_repl{};
+  if (try_make_inline_string_scalar(repl, h_repl)) {
+    auto const repl_size         = h_repl.size;
+    auto offsets_transformer_itr = cudf::detail::make_counting_transform_iterator(
+      0, cuda::proclaim_return_type<size_type>([d_strings, repl_size] __device__(size_type idx) {
+        return d_strings.is_null(idx) ? repl_size
+                                      : d_strings.element<string_view>(idx).size_bytes();
+      }));
+    auto [offsets_column, bytes] = cudf::strings::detail::make_offsets_child_column(
+      offsets_transformer_itr, offsets_transformer_itr + strings_count, stream, mr);
+    auto d_offsets =
+      cudf::detail::offsetalator_factory::make_input_iterator(offsets_column->view());
+
+    cuda::device_buffer<char> chars(stream, mr.get_output_mr(), bytes, cuda::no_init);
+    auto d_chars = chars.data();
+    thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
+                       cuda::counting_iterator<size_type>{0},
+                       strings_count,
+                       [d_strings, h_repl, d_offsets, d_chars] __device__(size_type idx) {
+                         if (d_strings.is_null(idx)) {
+                           memcpy(d_chars + d_offsets[idx], h_repl.bytes, h_repl.size);
+                         } else {
+                           auto const d_str = d_strings.element<string_view>(idx);
+                           memcpy(d_chars + d_offsets[idx], d_str.data(), d_str.size_bytes());
+                         }
+                       });
+
+    return make_strings_column(strings_count,
+                               std::move(offsets_column),
+                               std::move(chars),
+                               0,
+                               cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  }
+
+  string_view d_repl(repl.data(), repl.size());
 
   // build offsets column
   auto offsets_transformer_itr = cudf::detail::make_counting_transform_iterator(

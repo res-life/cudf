@@ -28,6 +28,12 @@ static cuda::device_buffer<char> make_string_device_buffer(std::string_view stri
                                                            cuda::stream_ref stream,
                                                            cudf::memory_resources mr)
 {
+  if (string.empty()) { return cuda::device_buffer<char>(stream, mr.get_output_mr()); }
+  if (string.size() <= cudf::detail::max_inline_small_device_write_bytes) {
+    cuda::device_buffer<char> buf(stream, mr.get_output_mr(), string.size(), cuda::no_init);
+    cudf::detail::async_write_small_device_bytes(buf.data(), string.data(), string.size(), stream);
+    return buf;
+  }
   auto host_data = cudf::detail::make_pinned_vector<char>(string.size(), stream);
   std::ranges::copy(string, host_data.begin());
   return cuda::device_buffer<char>(
@@ -78,7 +84,11 @@ string_scalar::string_scalar(std::string_view string,
                              cuda::stream_ref stream,
                              cudf::memory_resources mr)
   : scalar(data_type(type_id::STRING), is_valid, stream, mr),
-    _data(make_string_device_buffer(string, stream, mr))
+    _data(stream, mr.get_output_mr()),
+    _host_value(std::string(string)),
+    _mr(mr.get_output_mr()),
+    _stream(stream),
+    _device_allocated(false)
 {
   CUDF_EXPECTS(
     string.size() <= static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()),
@@ -89,7 +99,14 @@ string_scalar::string_scalar(std::string_view string,
 string_scalar::string_scalar(string_scalar const& other,
                              cuda::stream_ref stream,
                              cudf::memory_resources mr)
-  : scalar(other, stream, mr), _data(stream, mr.get_output_mr(), other._data)
+  : scalar(other, stream, mr),
+    _data(other._host_value.has_value()
+            ? cuda::device_buffer<char>(stream, mr.get_output_mr())
+            : cuda::device_buffer<char>(stream, mr.get_output_mr(), other._data)),
+    _host_value(other._host_value),
+    _mr(mr.get_output_mr()),
+    _stream(stream),
+    _device_allocated(!other._host_value.has_value())
 {
 }
 
@@ -111,7 +128,10 @@ string_scalar::string_scalar(value_type const& source,
                              cuda::stream_ref stream,
                              cudf::memory_resources mr)
   : scalar(data_type(type_id::STRING), is_valid, stream, mr),
-    _data(stream, mr.get_output_mr(), source.data(), source.data() + source.size_bytes())
+    _data(stream, mr.get_output_mr(), source.data(), source.data() + source.size_bytes()),
+    _mr(mr.get_output_mr()),
+    _stream(stream),
+    _device_allocated(true)
 {
 }
 
@@ -120,21 +140,42 @@ string_scalar::string_scalar(cuda::device_buffer<std::byte>&& data,
                              cuda::stream_ref stream,
                              cudf::memory_resources mr)
   : scalar(data_type(type_id::STRING), is_valid, stream, mr),
-    _data(std::move(data).template as_type<char>())
+    _data(std::move(data).template as_type<char>()),
+    _mr(mr.get_output_mr()),
+    _stream(stream),
+    _device_allocated(true)
 {
 }
 
 string_scalar::value_type string_scalar::value(cuda::stream_ref stream) const
 {
-  return value_type{data(), size()};
+  if (!_device_allocated && _host_value.has_value()) {
+    _stream = stream;
+    _data   = make_string_device_buffer(*_host_value, stream, cudf::memory_resources{_mr, _mr});
+    _device_allocated = true;
+  }
+  return value_type{_data.data(), size()};
 }
 
-size_type string_scalar::size() const { return _data.size(); }
+size_type string_scalar::size() const
+{
+  return _host_value.has_value() ? static_cast<size_type>(_host_value->size())
+                                 : static_cast<size_type>(_data.size());
+}
 
-char const* string_scalar::data() const { return _data.data(); }
+char const* string_scalar::data() const
+{
+  if (!_device_allocated && _host_value.has_value()) {
+    _data = make_string_device_buffer(*_host_value, _stream, cudf::memory_resources{_mr, _mr});
+    _device_allocated = true;
+  }
+  return _data.data();
+}
 
 std::string string_scalar::to_string(cuda::stream_ref stream) const
 {
+  if (_host_value.has_value()) { return *_host_value; }
+  if (_data.empty()) { return std::string{}; }
   std::string result(size(), '\0');
   detail::cuda_memcpy(host_span<char>{result.data(), result.size()},
                       device_span<char const>{data(), _data.size()},
@@ -189,6 +230,16 @@ fixed_point_scalar<T>::fixed_point_scalar(rmm::device_scalar<rep_type>&& data,
                                           cudf::memory_resources mr)
   : scalar{data_type{type_to_id<T>(), scale}, is_valid, stream, mr},
     _data{data.value(stream), stream, mr.get_output_mr()}
+{
+}
+
+template <typename T>
+fixed_point_scalar<T>::fixed_point_scalar(cudf::detail::device_scalar<rep_type>&& data,
+                                          numeric::scale_type scale,
+                                          bool is_valid,
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr)
+  : scalar{data_type{type_to_id<T>(), scale}, is_valid, stream, mr}, _data{std::move(data)}
 {
 }
 

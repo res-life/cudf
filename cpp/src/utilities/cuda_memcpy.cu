@@ -11,12 +11,27 @@
 #include <cudf/utilities/pinned_memory.hpp>
 
 #include <algorithm>
+#include <cstring>
 #include <ranges>
 #include <vector>
 
 namespace cudf::detail {
 
 namespace {
+
+constexpr std::size_t kMaxInlineSmallWriteBytes = 64;
+
+struct inline_small_bytes {
+  unsigned char bytes[kMaxInlineSmallWriteBytes];
+};
+
+CUDF_KERNEL void write_small_bytes_kernel(unsigned char* __restrict__ dst,
+                                          inline_small_bytes payload,
+                                          std::size_t size)
+{
+  auto const idx = threadIdx.x;
+  if (idx < size) { dst[idx] = payload.bytes[idx]; }
+}
 
 // Simple kernel to copy between device buffers
 CUDF_KERNEL void copy_kernel(char const* __restrict__ src, char* __restrict__ dst, size_t n)
@@ -139,6 +154,23 @@ void cuda_memcpy_async_impl(
   } else {
     CUDF_FAIL("Unsupported host memory kind");
   }
+}
+
+void async_write_small_device_bytes(void* dst,
+                                    void const* src,
+                                    std::size_t size,
+                                    cuda::stream_ref stream)
+{
+  if (size == 0) { return; }
+  if (size <= kMaxInlineSmallWriteBytes) {
+    inline_small_bytes payload{};
+    std::memcpy(payload.bytes, src, size);
+    write_small_bytes_kernel<<<1, static_cast<unsigned int>(size), 0, stream.get()>>>(
+      static_cast<unsigned char*>(dst), payload, size);
+    return;
+  }
+  CUDF_CUDA_TRY(cudf::detail::memcpy_async(dst, src, size, stream));
+  cudf::detail::sync_stream(stream);
 }
 
 }  // namespace cudf::detail

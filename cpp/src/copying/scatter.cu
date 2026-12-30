@@ -108,16 +108,57 @@ struct column_scalar_scatterer_impl {
     auto result      = std::make_unique<column>(target, stream, mr);
     auto result_view = result->mutable_view();
 
-    // Use permutation iterator with constant index to dereference scalar data
-    auto scalar_impl = static_cast<scalar_type_t<Element> const*>(&source.get());
-    auto scalar_iter =
-      cuda::make_permutation_iterator(scalar_impl->data(), cuda::make_constant_iterator(0));
+    // Use host constant iterator when scalar is host-backed to avoid device materialization.
+    auto const scatter_host_value = [&](Element host_val) {
+      auto const host_iter = cuda::make_constant_iterator(host_val);
+      thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
+                      host_iter,
+                      host_iter + scatter_rows,
+                      scatter_iter,
+                      result_view.begin<Element>());
+    };
 
-    thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
-                    scalar_iter,
-                    scalar_iter + scatter_rows,
-                    scatter_iter,
-                    result_view.begin<Element>());
+    bool scattered_from_host = false;
+    if constexpr (std::is_same_v<Element, int32_t>) {
+      if (source.get().type().id() == type_id::DECIMAL32) {
+        auto const* fp = static_cast<fixed_point_scalar<numeric::decimal32> const*>(&source.get());
+        if (fp->has_host_value()) {
+          scatter_host_value(fp->host_value());
+          scattered_from_host = true;
+        }
+      }
+    } else if constexpr (std::is_same_v<Element, int64_t>) {
+      if (source.get().type().id() == type_id::DECIMAL64) {
+        auto const* fp = static_cast<fixed_point_scalar<numeric::decimal64> const*>(&source.get());
+        if (fp->has_host_value()) {
+          scatter_host_value(fp->host_value());
+          scattered_from_host = true;
+        }
+      }
+    } else if constexpr (std::is_same_v<Element, __int128_t>) {
+      if (source.get().type().id() == type_id::DECIMAL128) {
+        auto const* fp = static_cast<fixed_point_scalar<numeric::decimal128> const*>(&source.get());
+        if (fp->has_host_value()) {
+          scatter_host_value(fp->host_value());
+          scattered_from_host = true;
+        }
+      }
+    }
+
+    if (!scattered_from_host) {
+      auto scalar_impl = static_cast<scalar_type_t<Element> const*>(&source.get());
+      if (!cudf::is_fixed_point(source.get().type()) && scalar_impl->has_host_value()) {
+        scatter_host_value(scalar_impl->host_value());
+      } else {
+        auto scalar_iter =
+          cuda::make_permutation_iterator(scalar_impl->data(), cuda::make_constant_iterator(0));
+        thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
+                        scalar_iter,
+                        scalar_iter + scatter_rows,
+                        scatter_iter,
+                        result_view.begin<Element>());
+      }
+    }
 
     scatter_scalar_bitmask_inplace(source, scatter_iter, scatter_rows, *result, stream, mr);
     return result;
@@ -138,7 +179,9 @@ struct column_scalar_scatterer_impl<string_view, MapIterator> {
                  cudf::data_type_error);
 
     auto const scalar_impl = static_cast<string_scalar const*>(&source.get());
-    auto const source_view = string_view(scalar_impl->data(), scalar_impl->size());
+    auto const source_view = (scalar_impl->size() == 0)
+                               ? string_view{}
+                               : string_view(scalar_impl->data(), scalar_impl->size());
     auto const begin       = cuda::make_constant_iterator(source_view);
     auto const end         = begin + scatter_rows;
     auto result            = strings::detail::scatter(begin, end, scatter_iter, target, stream, mr);

@@ -17,7 +17,9 @@
 #include <cuda/buffer>
 #include <cuda/stream>
 
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 /**
@@ -75,6 +77,10 @@ class scalar {
    * @return false Value is invalid/null
    */
   [[nodiscard]] bool is_valid(cuda::stream_ref stream = cudf::get_default_stream()) const;
+
+  [[nodiscard]] bool has_host_valid() const noexcept { return _is_valid.has_host_value(); }
+
+  [[nodiscard]] bool host_valid() const noexcept { return _is_valid.host_value(); }
 
   /**
    * @brief Returns a raw pointer to the validity bool in device memory.
@@ -179,6 +185,15 @@ class fixed_width_scalar : public scalar {
    * @return Value of the scalar
    */
   [[nodiscard]] T value(cuda::stream_ref stream = cudf::get_default_stream()) const;
+
+  [[nodiscard]] bool has_host_value() const noexcept { return _data.has_host_value(); }
+
+  [[nodiscard]] T host_value() const noexcept { return _data.host_value(); }
+
+  [[nodiscard]] cudf::detail::device_scalar<T> release_device_scalar() && noexcept
+  {
+    return std::move(_data);
+  }
 
   /**
    * @brief Returns a raw pointer to the value in device memory.
@@ -413,6 +428,12 @@ class fixed_point_scalar : public scalar {
     cuda::stream_ref stream   = cudf::get_default_stream(),
     cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
+  explicit fixed_point_scalar(cudf::detail::device_scalar<rep_type>&& data,
+                              numeric::scale_type scale,
+                              bool is_valid             = true,
+                              cuda::stream_ref stream   = cudf::get_default_stream(),
+                              cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
   /**
    * @brief Get the value of the scalar.
    *
@@ -420,6 +441,10 @@ class fixed_point_scalar : public scalar {
    * @return The value of the scalar
    */
   [[nodiscard]] rep_type value(cuda::stream_ref stream = cudf::get_default_stream()) const;
+
+  [[nodiscard]] bool has_host_value() const noexcept { return _data.has_host_value(); }
+
+  [[nodiscard]] rep_type host_value() const noexcept { return _data.host_value(); }
 
   /**
    * @brief Get the decimal32, decimal64 or decimal128.
@@ -583,10 +608,21 @@ class string_scalar : public scalar {
    */
   [[nodiscard]] char const* data() const;
 
+  [[nodiscard]] bool has_host_value() const noexcept { return _host_value.has_value(); }
+
+  [[nodiscard]] std::string_view host_value() const noexcept
+  {
+    return std::string_view{*_host_value};
+  }
+
  protected:
-  cuda::device_buffer<char> _data{
+  mutable cuda::device_buffer<char> _data{
     cudf::get_default_stream(),
     cudf::get_current_device_resource_ref()};  ///< device memory containing the string
+  std::optional<std::string> _host_value{};    ///< cached host string when constructed from host
+  cuda::mr::device_resource_ref _mr{cudf::get_current_device_resource_ref()};
+  mutable cuda::stream_ref _stream{cudf::get_default_stream()};
+  mutable bool _device_allocated{false};
 };
 
 /**

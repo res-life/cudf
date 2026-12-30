@@ -11,6 +11,7 @@
 #include <cudf/scalar/scalar_device_view.cuh>
 #include <cudf/strings/combine.hpp>
 #include <cudf/strings/detail/combine.hpp>
+#include <cudf/strings/detail/inline_string_scalar.cuh>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/utilities.cuh>
 #include <cudf/strings/string_view.cuh>
@@ -107,6 +108,55 @@ struct concat_strings_fn : concat_strings_base {
   __device__ void operator()(std::size_t idx) { process_row(idx, d_separator); }
 };
 
+struct inline_concat_strings_fn {
+  table_device_view const d_table;
+  inline_string_scalar const h_separator;
+  inline_string_scalar const h_narep;
+  bool const narep_valid;
+  separator_on_nulls separate_nulls;
+  size_type* d_sizes{};
+  char* d_chars{};
+  cudf::detail::input_offsetalator d_offsets{};
+
+  __device__ void operator()(std::size_t idx)
+  {
+    auto const row = static_cast<size_type>(idx);
+    if (!narep_valid &&
+        thrust::any_of(thrust::seq, d_table.begin(), d_table.end(), [row](auto const& col) {
+          return col.is_null(row);
+        })) {
+      if (!d_chars) { d_sizes[row] = 0; }
+      return;
+    }
+
+    char* d_buffer       = d_chars ? d_chars + d_offsets[row] : nullptr;
+    size_type bytes      = 0;
+    bool write_separator = false;
+    auto const sep_view  = h_separator.view();
+    auto const na_view   = h_narep.view();
+
+    for (auto itr = d_table.begin(); itr < d_table.end(); ++itr) {
+      auto const d_column     = *itr;
+      bool const null_element = d_column.is_null(row);
+
+      if (write_separator && (separate_nulls == separator_on_nulls::YES || !null_element)) {
+        if (d_buffer) d_buffer = detail::copy_string(d_buffer, sep_view);
+        bytes += sep_view.size_bytes();
+        write_separator = false;
+      }
+
+      auto const d_str = null_element ? na_view : d_column.element<string_view>(row);
+      if (d_buffer) d_buffer = detail::copy_string(d_buffer, d_str);
+      bytes += d_str.size_bytes();
+
+      write_separator =
+        write_separator || (separate_nulls == separator_on_nulls::YES) || !null_element;
+    }
+
+    if (!d_chars) { d_sizes[row] = bytes; }
+  }
+};
+
 }  // namespace
 
 std::unique_ptr<column> concatenate(table_view const& strings_columns,
@@ -128,11 +178,41 @@ std::unique_ptr<column> concatenate(table_view const& strings_columns,
     return make_empty_column(type_id::STRING);
 
   CUDF_EXPECTS(separator.is_valid(stream), "Parameter separator must be a valid string_scalar");
+
+  auto d_table = table_device_view::create(strings_columns, stream, mr.as_temporary());
+
+  inline_string_scalar h_sep{};
+  inline_string_scalar h_narep{};
+  bool const narep_valid = narep.is_valid(stream);
+  if (try_make_inline_string_scalar(separator, h_sep) &&
+      (!narep_valid || try_make_inline_string_scalar(narep, h_narep))) {
+    inline_concat_strings_fn fn{*d_table, h_sep, h_narep, narep_valid, separate_nulls};
+    auto [offsets_column, chars] = make_strings_children(fn, strings_count, stream, mr);
+    if (narep_valid) {
+      return make_strings_column(strings_count,
+                                 std::move(offsets_column),
+                                 std::move(chars),
+                                 0,
+                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+    }
+    auto [null_mask, null_count] = cudf::detail::valid_if(
+      cuda::counting_iterator<size_type>{0},
+      cuda::counting_iterator<size_type>{strings_count},
+      [d_table = *d_table] __device__(size_type idx) {
+        return !thrust::any_of(thrust::seq, d_table.begin(), d_table.end(), [idx](auto col) {
+          return col.is_null(idx);
+        });
+      },
+      stream,
+      mr);
+    return make_strings_column(
+      strings_count, std::move(offsets_column), std::move(chars), null_count, std::move(null_mask));
+  }
+
   string_view d_separator(separator.data(), separator.size());
   auto d_narep = get_scalar_device_view(const_cast<string_scalar&>(narep));
 
   // Create device views from the strings columns.
-  auto d_table = table_device_view::create(strings_columns, stream, mr.as_temporary());
   concat_strings_fn fn{*d_table, d_separator, d_narep, separate_nulls};
   auto [offsets_column, chars] = make_strings_children(fn, strings_count, stream, mr);
 

@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2019-2024, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -27,58 +27,46 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   private static final Logger LOG = LoggerFactory.getLogger(Scalar.class);
+  private static final byte[] ZERO_DECIMAL128_BYTES = new byte[DType.DTypeEnum.DECIMAL128.sizeInBytes];
 
   private final DType type;
   private int refCount;
-  private final OffHeapState offHeap;
+  private volatile OffHeapState offHeap;
+  private final boolean hostBacked;
+  private final boolean hostValid;
+  private final long hostPrimitiveBits;
+  private final byte[] hostBytes;
+  private volatile boolean closed;
 
   public static Scalar fromNull(DType type) {
     switch (type.typeId) {
     case EMPTY:
     case BOOL8:
-      return new Scalar(type, makeBool8Scalar(false, false));
     case INT8:
-      return new Scalar(type, makeInt8Scalar((byte)0, false));
     case UINT8:
-      return new Scalar(type, makeUint8Scalar((byte)0, false));
     case INT16:
-      return new Scalar(type, makeInt16Scalar((short)0, false));
     case UINT16:
-      return new Scalar(type, makeUint16Scalar((short)0, false));
     case INT32:
-      return new Scalar(type, makeInt32Scalar(0, false));
     case UINT32:
-      return new Scalar(type, makeUint32Scalar(0, false));
     case TIMESTAMP_DAYS:
-      return new Scalar(type, makeTimestampDaysScalar(0, false));
     case FLOAT32:
-      return new Scalar(type, makeFloat32Scalar(0, false));
     case FLOAT64:
-      return new Scalar(type, makeFloat64Scalar(0, false));
     case INT64:
-      return new Scalar(type, makeInt64Scalar(0, false));
     case UINT64:
-      return new Scalar(type, makeUint64Scalar(0, false));
     case TIMESTAMP_SECONDS:
     case TIMESTAMP_MILLISECONDS:
     case TIMESTAMP_MICROSECONDS:
     case TIMESTAMP_NANOSECONDS:
-      return new Scalar(type, makeTimestampTimeScalar(type.typeId.getNativeId(), 0, false));
     case STRING:
-      return new Scalar(type, makeStringScalar(null, false));
     case DURATION_DAYS:
-      return new Scalar(type, makeDurationDaysScalar(0, false));
     case DURATION_MICROSECONDS:
     case DURATION_MILLISECONDS:
     case DURATION_NANOSECONDS:
     case DURATION_SECONDS:
-      return new Scalar(type, makeDurationTimeScalar(type.typeId.getNativeId(), 0, false));
     case DECIMAL32:
-      return new Scalar(type, makeDecimal32Scalar(0, type.getScale(), false));
     case DECIMAL64:
-      return new Scalar(type, makeDecimal64Scalar(0L, type.getScale(), false));
     case DECIMAL128:
-      return new Scalar(type, makeDecimal128Scalar(BigInteger.ZERO.toByteArray(), type.getScale(), false));
+      return new Scalar(type, false, 0L, null);
     case LIST:
       throw new IllegalArgumentException("Please call 'listFromNull' to create a null list scalar.");
     default:
@@ -87,7 +75,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   public static Scalar fromBool(boolean value) {
-    return new Scalar(DType.BOOL8, makeBool8Scalar(value, true));
+    return new Scalar(DType.BOOL8, true, value ? 1L : 0L, null);
   }
 
   public static Scalar fromBool(Boolean value) {
@@ -98,7 +86,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   public static Scalar fromByte(byte value) {
-    return new Scalar(DType.INT8, makeInt8Scalar(value, true));
+    return new Scalar(DType.INT8, true, value, null);
   }
 
   public static Scalar fromByte(Byte value) {
@@ -109,7 +97,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   public static Scalar fromUnsignedByte(byte value) {
-    return new Scalar(DType.UINT8, makeUint8Scalar(value, true));
+    return new Scalar(DType.UINT8, true, value, null);
   }
 
   public static Scalar fromUnsignedByte(Byte value) {
@@ -120,7 +108,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   public static Scalar fromShort(short value) {
-    return new Scalar(DType.INT16, makeInt16Scalar(value, true));
+    return new Scalar(DType.INT16, true, value, null);
   }
 
   public static Scalar fromShort(Short value) {
@@ -131,7 +119,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   public static Scalar fromUnsignedShort(short value) {
-    return new Scalar(DType.UINT16, makeUint16Scalar(value, true));
+    return new Scalar(DType.UINT16, true, value, null);
   }
 
   public static Scalar fromUnsignedShort(Short value) {
@@ -147,7 +135,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    * @return - Scalar value
    */
   public static Scalar durationDaysFromInt(int value) {
-    return new Scalar(DType.DURATION_DAYS, makeDurationDaysScalar(value, true));
+    return new Scalar(DType.DURATION_DAYS, true, value, null);
   }
 
   /**
@@ -163,7 +151,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   public static Scalar fromInt(int value) {
-    return new Scalar(DType.INT32, makeInt32Scalar(value, true));
+    return new Scalar(DType.INT32, true, value, null);
   }
 
   public static Scalar fromInt(Integer value) {
@@ -174,7 +162,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   public static Scalar fromUnsignedInt(int value) {
-    return new Scalar(DType.UINT32, makeUint32Scalar(value, true));
+    return new Scalar(DType.UINT32, true, value, null);
   }
 
   public static Scalar fromUnsignedInt(Integer value) {
@@ -185,7 +173,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   public static Scalar fromLong(long value) {
-    return new Scalar(DType.INT64, makeInt64Scalar(value, true));
+    return new Scalar(DType.INT64, true, value, null);
   }
 
   public static Scalar fromLong(Long value) {
@@ -196,7 +184,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   public static Scalar fromUnsignedLong(long value) {
-    return new Scalar(DType.UINT64, makeUint64Scalar(value, true));
+    return new Scalar(DType.UINT64, true, value, null);
   }
 
   public static Scalar fromUnsignedLong(Long value) {
@@ -207,24 +195,21 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   public static Scalar fromFloat(float value) {
-    return new Scalar(DType.FLOAT32, makeFloat32Scalar(value, true));
+    return new Scalar(DType.FLOAT32, true, Float.floatToRawIntBits(value), null);
   }
 
   public static Scalar fromDecimal(int scale, int unscaledValue) {
-    long handle = makeDecimal32Scalar(unscaledValue, scale, true);
-    return new Scalar(DType.create(DType.DTypeEnum.DECIMAL32, scale), handle);
+    return new Scalar(DType.create(DType.DTypeEnum.DECIMAL32, scale), true, unscaledValue, null);
   }
 
   public static Scalar fromDecimal(int scale, long unscaledValue) {
-    long handle = makeDecimal64Scalar(unscaledValue, scale, true);
-    return new Scalar(DType.create(DType.DTypeEnum.DECIMAL64, scale), handle);
+    return new Scalar(DType.create(DType.DTypeEnum.DECIMAL64, scale), true, unscaledValue, null);
   }
 
   public static Scalar fromDecimal(int scale, BigInteger unscaledValue) {
     byte[] unscaledValueBytes = unscaledValue.toByteArray();
-    byte[] finalBytes =  convertDecimal128FromJavaToCudf(unscaledValueBytes);
-    long handle = makeDecimal128Scalar(finalBytes, scale, true);
-    return new Scalar(DType.create(DType.DTypeEnum.DECIMAL128, scale), handle);
+    byte[] finalBytes = convertDecimal128FromJavaToCudf(unscaledValueBytes);
+    return new Scalar(DType.create(DType.DTypeEnum.DECIMAL128, scale), true, 0L, finalBytes);
   }
 
   public static Scalar fromFloat(Float value) {
@@ -235,7 +220,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   public static Scalar fromDouble(double value) {
-    return new Scalar(DType.FLOAT64, makeFloat64Scalar(value, true));
+    return new Scalar(DType.FLOAT64, true, Double.doubleToRawLongBits(value), null);
   }
 
   public static Scalar fromDouble(Double value) {
@@ -257,21 +242,19 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
     if (unscaledValue == null) {
       return Scalar.fromNull(dt);
     }
-    long handle;
     if (dt.typeId == DType.DTypeEnum.DECIMAL32) {
-      handle = makeDecimal32Scalar(unscaledValue.intValueExact(), dt.getScale(), true);
+      return new Scalar(dt, true, unscaledValue.intValueExact(), null);
     } else if (dt.typeId == DType.DTypeEnum.DECIMAL64) {
-      handle = makeDecimal64Scalar(unscaledValue.longValueExact(), dt.getScale(), true);
+      return new Scalar(dt, true, unscaledValue.longValueExact(), null);
     } else {
       byte[] unscaledValueBytes = unscaledValue.toByteArray();
-      byte[] finalBytes =  convertDecimal128FromJavaToCudf(unscaledValueBytes);
-      handle = makeDecimal128Scalar(finalBytes, dt.getScale(), true);
+      byte[] finalBytes = convertDecimal128FromJavaToCudf(unscaledValueBytes);
+      return new Scalar(dt, true, 0L, finalBytes);
     }
-    return new Scalar(dt, handle);
   }
 
   public static Scalar timestampDaysFromInt(int value) {
-    return new Scalar(DType.TIMESTAMP_DAYS, makeTimestampDaysScalar(value, true));
+    return new Scalar(DType.TIMESTAMP_DAYS, true, value, null);
   }
 
   public static Scalar timestampDaysFromInt(Integer value) {
@@ -296,7 +279,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
         }
         return durationDaysFromInt(intValue);
       } else {
-        return new Scalar(type, makeDurationTimeScalar(type.typeId.getNativeId(), value, true));
+        return new Scalar(type, true, value, null);
       }
     } else {
       throw new IllegalArgumentException("type is not a timestamp: " + type);
@@ -325,7 +308,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
         }
         return timestampDaysFromInt(intValue);
       } else {
-        return new Scalar(type, makeTimestampTimeScalar(type.typeId.getNativeId(), value, true));
+        return new Scalar(type, true, value, null);
       }
     } else {
       throw new IllegalArgumentException("type is not a timestamp: " + type);
@@ -340,7 +323,10 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   public static Scalar fromString(String value) {
-    return fromUTF8String(value == null ? null : value.getBytes(StandardCharsets.UTF_8));
+    if (value == null) {
+      return fromNull(DType.STRING);
+    }
+    return new Scalar(DType.STRING, true, 0L, value.getBytes(StandardCharsets.UTF_8));
   }
 
   /**
@@ -352,7 +338,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
     if (value == null) {
       return fromNull(DType.STRING);
     }
-    return new Scalar(DType.STRING, makeStringScalar(value, true));
+    return new Scalar(DType.STRING, true, 0L, value.clone());
   }
 
   /**
@@ -510,6 +496,17 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   private static native long makeStructScalar(long[] viewHandles, boolean isValid);
   private static native long repeatString(long scalarHandle, int repeatTimes);
 
+  private Scalar(DType type, boolean hostValid, long hostPrimitiveBits, byte[] hostBytes) {
+    this.type = type;
+    this.hostBacked = true;
+    this.hostValid = hostValid;
+    this.hostPrimitiveBits = hostPrimitiveBits;
+    this.hostBytes = hostBytes;
+    this.offHeap = null;
+    this.refCount = 1;
+    this.closed = false;
+  }
+
   /**
    * Constructor to create a scalar from a native handle and a type.
    *
@@ -518,9 +515,83 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    */
   public Scalar(DType type, long scalarHandle) {
     this.type = type;
+    this.hostBacked = false;
+    this.hostValid = false;
+    this.hostPrimitiveBits = 0L;
+    this.hostBytes = null;
+    this.closed = (scalarHandle == 0);
     this.offHeap = new OffHeapState(scalarHandle);
     MemoryCleaner.register(this, offHeap);
     incRefCount();
+  }
+
+  public boolean isHostBackedOpen() {
+    return hostBacked && !closed;
+  }
+
+  public boolean getHostValid() {
+    return hostValid;
+  }
+
+  public long getHostPrimitiveBits() {
+    return hostPrimitiveBits;
+  }
+
+  public byte[] getHostBytes() {
+    return hostBytes;
+  }
+
+  private long materializeNativeHandle() {
+    switch (type.typeId) {
+    case EMPTY:
+    case BOOL8:
+      return makeBool8Scalar(hostPrimitiveBits != 0L, hostValid);
+    case INT8:
+      return makeInt8Scalar((byte) hostPrimitiveBits, hostValid);
+    case UINT8:
+      return makeUint8Scalar((byte) hostPrimitiveBits, hostValid);
+    case INT16:
+      return makeInt16Scalar((short) hostPrimitiveBits, hostValid);
+    case UINT16:
+      return makeUint16Scalar((short) hostPrimitiveBits, hostValid);
+    case INT32:
+      return makeInt32Scalar((int) hostPrimitiveBits, hostValid);
+    case UINT32:
+      return makeUint32Scalar((int) hostPrimitiveBits, hostValid);
+    case TIMESTAMP_DAYS:
+      return makeTimestampDaysScalar((int) hostPrimitiveBits, hostValid);
+    case FLOAT32:
+      return makeFloat32Scalar(Float.intBitsToFloat((int) hostPrimitiveBits), hostValid);
+    case FLOAT64:
+      return makeFloat64Scalar(Double.longBitsToDouble(hostPrimitiveBits), hostValid);
+    case INT64:
+      return makeInt64Scalar(hostPrimitiveBits, hostValid);
+    case UINT64:
+      return makeUint64Scalar(hostPrimitiveBits, hostValid);
+    case TIMESTAMP_SECONDS:
+    case TIMESTAMP_MILLISECONDS:
+    case TIMESTAMP_MICROSECONDS:
+    case TIMESTAMP_NANOSECONDS:
+      return makeTimestampTimeScalar(type.typeId.getNativeId(), hostPrimitiveBits, hostValid);
+    case STRING:
+      return makeStringScalar(hostValid ? hostBytes : null, hostValid);
+    case DURATION_DAYS:
+      return makeDurationDaysScalar((int) hostPrimitiveBits, hostValid);
+    case DURATION_MICROSECONDS:
+    case DURATION_MILLISECONDS:
+    case DURATION_NANOSECONDS:
+    case DURATION_SECONDS:
+      return makeDurationTimeScalar(type.typeId.getNativeId(), hostPrimitiveBits, hostValid);
+    case DECIMAL32:
+      return makeDecimal32Scalar((int) hostPrimitiveBits, type.getScale(), hostValid);
+    case DECIMAL64:
+      return makeDecimal64Scalar(hostPrimitiveBits, type.getScale(), hostValid);
+    case DECIMAL128:
+      return makeDecimal128Scalar(
+          hostBytes != null ? hostBytes : ZERO_DECIMAL128_BYTES, type.getScale(), hostValid);
+    default:
+      throw new IllegalArgumentException("Unexpected type: " + type);
+    }
   }
 
   /**
@@ -529,7 +600,28 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    * @return The native handle
    */
   public long getScalarHandle() {
-    return offHeap.scalarHandle;
+    OffHeapState state = this.offHeap;
+    if (state != null) {
+      return state.scalarHandle;
+    }
+    if (!hostBacked || closed) {
+      return 0L;
+    }
+    synchronized (this) {
+      if (closed) {
+        return 0L;
+      }
+      if (this.offHeap == null) {
+        long handle = materializeNativeHandle();
+        OffHeapState newState = new OffHeapState(handle);
+        MemoryCleaner.register(this, newState);
+        for (int i = 0; i < refCount; i++) {
+          newState.addRef();
+        }
+        this.offHeap = newState;
+      }
+      return this.offHeap.scalarHandle;
+    }
   }
 
   /**
@@ -537,11 +629,15 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    * to decrement the reference count again.
    */
   public synchronized Scalar incRefCount() {
-    if (offHeap.scalarHandle == 0) {
-      offHeap.logRefCountDebug("INC AFTER CLOSE " + this);
+    if (closed || (!hostBacked && offHeap.scalarHandle == 0)) {
+      if (offHeap != null) {
+        offHeap.logRefCountDebug("INC AFTER CLOSE " + this);
+      }
       throw new IllegalStateException("Scalar is already closed");
     }
-    offHeap.addRef();
+    if (offHeap != null) {
+      offHeap.addRef();
+    }
     ++refCount;
     return this;
   }
@@ -552,11 +648,18 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   @Override
   public synchronized void close() {
     refCount--;
-    offHeap.delRef();
+    if (offHeap != null) {
+      offHeap.delRef();
+    }
     if (refCount == 0) {
-      offHeap.clean(false);
+      closed = true;
+      if (offHeap != null) {
+        offHeap.clean(false);
+      }
     } else if (refCount < 0) {
-      offHeap.logRefCountDebug("double free " + this);
+      if (offHeap != null) {
+        offHeap.logRefCountDebug("double free " + this);
+      }
       throw new IllegalStateException("Close called too many times " + this);
     }
   }
@@ -567,6 +670,9 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   public boolean isValid() {
+    if (hostBacked && !closed) {
+      return hostValid;
+    }
     return isScalarValid(getScalarHandle());
   }
 
@@ -574,6 +680,9 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    * Returns the scalar value as a boolean.
    */
   public boolean getBoolean() {
+    if (hostBacked && !closed) {
+      return hostPrimitiveBits != 0L;
+    }
     return getByte(getScalarHandle()) != 0;
   }
 
@@ -581,6 +690,9 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    * Returns the scalar value as a byte.
    */
   public byte getByte() {
+    if (hostBacked && !closed) {
+      return (byte) hostPrimitiveBits;
+    }
     return getByte(getScalarHandle());
   }
 
@@ -588,6 +700,9 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    * Returns the scalar value as a short.
    */
   public short getShort() {
+    if (hostBacked && !closed) {
+      return (short) hostPrimitiveBits;
+    }
     return getShort(getScalarHandle());
   }
 
@@ -595,6 +710,9 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    * Returns the scalar value as an int.
    */
   public int getInt() {
+    if (hostBacked && !closed) {
+      return (int) hostPrimitiveBits;
+    }
     return getInt(getScalarHandle());
   }
 
@@ -602,6 +720,9 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    * Returns the scalar value as a long.
    */
   public long getLong() {
+    if (hostBacked && !closed) {
+      return hostPrimitiveBits;
+    }
     return getLong(getScalarHandle());
   }
 
@@ -609,6 +730,11 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    * Returns the BigDecimal unscaled scalar value as a byte array.
    */
   public byte[] getBigInteger() {
+    if (hostBacked && !closed) {
+      byte[] res = (hostBytes != null ? hostBytes : ZERO_DECIMAL128_BYTES).clone();
+      convertInPlaceToBigEndian(res);
+      return res;
+    }
     byte[] res = getBigIntegerBytes(getScalarHandle());
     convertInPlaceToBigEndian(res);
     return res;
@@ -618,6 +744,9 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    * Returns the scalar value as a float.
    */
   public float getFloat() {
+    if (hostBacked && !closed) {
+      return Float.intBitsToFloat((int) hostPrimitiveBits);
+    }
     return getFloat(getScalarHandle());
   }
 
@@ -625,6 +754,9 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    * Returns the scalar value as a double.
    */
   public double getDouble() {
+    if (hostBacked && !closed) {
+      return Double.longBitsToDouble(hostPrimitiveBits);
+    }
     return getDouble(getScalarHandle());
   }
 
@@ -646,6 +778,9 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    * Returns the scalar value as a Java string.
    */
   public String getJavaString() {
+    if (hostBacked && !closed) {
+      return hostBytes == null ? "" : new String(hostBytes, StandardCharsets.UTF_8);
+    }
     return new String(getUTF8(getScalarHandle()), StandardCharsets.UTF_8);
   }
 
@@ -653,6 +788,9 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
    * Returns the scalar value as UTF-8 data.
    */
   public byte[] getUTF8() {
+    if (hostBacked && !closed) {
+      return hostBytes == null ? new byte[0] : hostBytes.clone();
+    }
     return getUTF8(getScalarHandle());
   }
 
@@ -694,11 +832,20 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   }
 
   static long binaryOp(Scalar lhs, ColumnView rhs, BinaryOp op, DType outputType) {
+    if (lhs.isHostBackedOpen()) {
+      DType lt = lhs.getType();
+      return binaryOpSVHost(lt.typeId.getNativeId(), lt.getScale(), lhs.getHostValid(),
+          lhs.getHostPrimitiveBits(), lhs.getHostBytes(), rhs.getNativeView(),
+          op.nativeId, outputType.typeId.getNativeId(), outputType.getScale());
+    }
     return binaryOpSV(lhs.getScalarHandle(), rhs.getNativeView(),
         op.nativeId, outputType.typeId.getNativeId(), outputType.getScale());
   }
 
   private static native long binaryOpSV(long lhs, long rhs, int op, int dtype, int scale);
+
+  private static native long binaryOpSVHost(int lhsDtype, int lhsScale, boolean lhsValid,
+      long lhsPrimitiveBits, byte[] lhsBytes, long rhs, int op, int outDtype, int outScale);
 
   @Override
   public boolean equals(Object o) {
@@ -818,7 +965,9 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
   public String toString() {
     StringBuilder sb = new StringBuilder("Scalar{type=");
     sb.append(type);
-    if (getScalarHandle() != 0) {
+    OffHeapState state = this.offHeap;
+    boolean hasValue = (hostBacked && !closed) || (state != null && state.scalarHandle != 0);
+    if (hasValue) {
       sb.append(" value=");
       switch (type.typeId) {
       case BOOL8:
@@ -838,6 +987,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
         break;
       case INT32:
       case TIMESTAMP_DAYS:
+      case DURATION_DAYS:
         sb.append(getInt());
         break;
       case UINT32:
@@ -848,6 +998,10 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
       case TIMESTAMP_MILLISECONDS:
       case TIMESTAMP_MICROSECONDS:
       case TIMESTAMP_NANOSECONDS:
+      case DURATION_SECONDS:
+      case DURATION_MILLISECONDS:
+      case DURATION_MICROSECONDS:
+      case DURATION_NANOSECONDS:
         sb.append(getLong());
         break;
       case UINT64:
@@ -877,16 +1031,23 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
           sb.append(v.toString());
         }
         break;
+      case EMPTY:
+        sb.append("null");
+        break;
       default:
         throw new IllegalArgumentException("Unknown scalar type: " + type);
       }
     }
 
-    sb.append("} (ID: ");
-    sb.append(offHeap.id);
-    sb.append(" ");
-    sb.append(Long.toHexString(offHeap.scalarHandle));
-    sb.append(")");
+    if (state != null) {
+      sb.append("} (ID: ");
+      sb.append(state.id);
+      sb.append(" ");
+      sb.append(Long.toHexString(state.scalarHandle));
+      sb.append(")");
+    } else {
+      sb.append("} (host-backed)");
+    }
     return sb.toString();
   }
 

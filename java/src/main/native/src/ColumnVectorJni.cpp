@@ -6,6 +6,7 @@
 #include "cudf_jni_apis.hpp"
 #include "dtype_utils.hpp"
 #include "jni_utils.hpp"
+#include "scalar_jni_utils.hpp"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
@@ -100,6 +101,32 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnVector_sequence(
     auto step        = reinterpret_cast<cudf::scalar const*>(j_step);
     return release_as_jlong(step ? cudf::sequence(row_count, *initial_val, *step)
                                  : cudf::sequence(row_count, *initial_val));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnVector_sequenceHost(JNIEnv* env,
+                                                                      jclass,
+                                                                      jint init_type_id,
+                                                                      jlong init_bits,
+                                                                      jboolean has_step,
+                                                                      jint step_type_id,
+                                                                      jlong step_bits,
+                                                                      jint row_count)
+{
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    return cudf::jni::with_host_scalar(
+      env, init_type_id, 0, JNI_TRUE, init_bits, nullptr, [&](cudf::scalar const& init_s) {
+        if (has_step) {
+          return cudf::jni::with_host_scalar(
+            env, step_type_id, 0, JNI_TRUE, step_bits, nullptr, [&](cudf::scalar const& step_s) {
+              return release_as_jlong(cudf::sequence(row_count, init_s, step_s));
+            });
+        }
+        return release_as_jlong(cudf::sequence(row_count, init_s));
+      });
   }
   JNI_CATCH(env, 0);
 }
@@ -248,6 +275,32 @@ Java_ai_rapids_cudf_ColumnVector_stringConcatenation(JNIEnv* env,
 }
 
 JNIEXPORT jlong JNICALL
+Java_ai_rapids_cudf_ColumnVector_stringConcatenationHost(JNIEnv* env,
+                                                         jclass,
+                                                         jlongArray column_handles,
+                                                         jboolean sep_valid,
+                                                         jbyteArray sep_bytes,
+                                                         jboolean narep_valid,
+                                                         jbyteArray narep_bytes,
+                                                         jboolean separate_nulls)
+{
+  JNI_NULL_CHECK(env, column_handles, "array of column handles is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto separator_scalar = cudf::jni::make_host_string_scalar(env, sep_valid, sep_bytes);
+    auto narep_scalar     = cudf::jni::make_host_string_scalar(env, narep_valid, narep_bytes);
+    auto null_policy      = separate_nulls ? cudf::strings::separator_on_nulls::YES
+                                           : cudf::strings::separator_on_nulls::NO;
+    cudf::jni::native_jpointerArray<cudf::column_view> n_cudf_columns(env, column_handles);
+    auto column_views = n_cudf_columns.get_dereferenced();
+    return release_as_jlong(cudf::strings::concatenate(
+      cudf::table_view(column_views), separator_scalar, narep_scalar, null_policy));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL
 Java_ai_rapids_cudf_ColumnVector_stringConcatenationSepCol(JNIEnv* env,
                                                            jclass,
                                                            jlongArray column_handles,
@@ -387,6 +440,30 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnVector_fromScalar(JNIEnv* env,
     } else {
       return release_as_jlong(cudf::make_column_from_scalar(*scalar_val, row_count));
     }
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnVector_fromScalarHost(JNIEnv* env,
+                                                                        jclass,
+                                                                        jint scalar_dtype,
+                                                                        jint scalar_scale,
+                                                                        jboolean scalar_valid,
+                                                                        jlong scalar_primitive_bits,
+                                                                        jbyteArray scalar_bytes,
+                                                                        jint row_count)
+{
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    return cudf::jni::with_host_scalar(
+      env,
+      scalar_dtype,
+      scalar_scale,
+      scalar_valid,
+      scalar_primitive_bits,
+      scalar_bytes,
+      [&](auto const& s) { return release_as_jlong(cudf::make_column_from_scalar(s, row_count)); });
   }
   JNI_CATCH(env, 0);
 }

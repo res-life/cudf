@@ -793,6 +793,10 @@ public final class Table implements AutoCloseable {
   private static native long[] scatterScalars(long[] srcScalarHandles, long scatterView,
                                              long targetTableHandle)
                                              throws CudfException;
+  private static native long[] scatterScalarsHost(int[] typeIds, int[] scales, boolean[] valids,
+                                                  long[] primBits, byte[][] bytes,
+                                                  long scatterView, long targetTableHandle)
+                                                  throws CudfException;
 
   private static native long[] repeatStaticCount(long tableHandle, int count);
 
@@ -2998,9 +3002,39 @@ public final class Table implements AutoCloseable {
    *         target table.
    */
   public static Table scatter(Scalar[] source, ColumnView scatterMap, Table target) {
+    boolean allHost = true;
+    for (int i = 0; i < source.length; ++i) {
+      assert source[i] != null : "Scalar vectors passed in should not contain null";
+      if (!source[i].isHostBackedOpen()) {
+        allHost = false;
+      }
+    }
+    if (allHost) {
+      int n = source.length;
+      int[] typeIds = new int[n];
+      int[] scales = new int[n];
+      boolean[] valids = new boolean[n];
+      long[] primBits = new long[n];
+      byte[][] bytes = new byte[n][];
+      for (int i = 0; i < n; ++i) {
+        DType t = source[i].getType();
+        typeIds[i] = t.typeId.getNativeId();
+        scales[i] = t.getScale();
+        valids[i] = source[i].getHostValid();
+        primBits[i] = source[i].getHostPrimitiveBits();
+        bytes[i] = source[i].getHostBytes();
+      }
+      try {
+        return fromRowCountAndColumns(scatterScalarsHost(typeIds, scales, valids, primBits, bytes,
+            scatterMap.getNativeView(), target.getNativeView()));
+      } finally {
+        reachabilityFence(source);
+        reachabilityFence(scatterMap);
+        reachabilityFence(target);
+      }
+    }
     long[] srcScalarHandles = new long[source.length];
     for(int i = 0; i < source.length; ++i) {
-      assert source[i] != null : "Scalar vectors passed in should not contain null";
       srcScalarHandles[i] = source[i].getScalarHandle();
     }
     try {

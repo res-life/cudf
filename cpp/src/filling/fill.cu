@@ -72,11 +72,16 @@ struct in_place_fill_range_dispatch {
                   cuda::stream_ref stream,
                   cudf::memory_resources mr)
   {
-    auto unscaled = static_cast<cudf::fixed_point_scalar<T> const&>(value).value(stream);
-    using RepType = typename T::rep;
-    auto s        = cudf::numeric_scalar<RepType>(
-      unscaled, value.is_valid(stream), stream, mr.get_temporary_mr());
-    in_place_fill<RepType>(destination, begin, end, s, stream, mr);
+    auto const& fp_scalar = static_cast<cudf::fixed_point_scalar<T> const&>(value);
+    auto const unscaled   = fp_scalar.value(stream);
+    bool const is_valid   = fp_scalar.is_valid(stream);
+    cudf::detail::copy_range(cuda::make_constant_iterator(unscaled),
+                             cuda::make_constant_iterator(is_valid),
+                             destination,
+                             begin,
+                             end,
+                             stream,
+                             mr);
   }
 
   template <typename T, typename... Args>

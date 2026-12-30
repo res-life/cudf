@@ -293,64 +293,49 @@ cudf::ast::table_reference jni_to_table_reference(jbyte jni_value)
 struct make_literal {
   /** Construct an AST literal from a numeric value */
   template <typename T, std::enable_if_t<cudf::is_numeric<T>()>* = nullptr>
-  cudf::ast::literal const& operator()(cudf::data_type dtype,
+  cudf::ast::literal const& operator()(cudf::data_type,
                                        bool is_valid,
                                        cudf::jni::ast::compiled_expr& compiled_expr,
                                        jni_serialized_ast& jni_ast) const
   {
-    std::unique_ptr<cudf::scalar> scalar_ptr = cudf::make_numeric_scalar(dtype);
-    scalar_ptr->set_valid_async(is_valid);
-    if (is_valid) {
-      T val            = jni_ast.read<T>();
-      using ScalarType = cudf::scalar_type_t<T>;
-      static_cast<ScalarType*>(scalar_ptr.get())->set_value(val);
-    }
-
+    T const val = is_valid ? jni_ast.read<T>() : T{};
+    std::unique_ptr<cudf::scalar> scalar_ptr =
+      std::make_unique<cudf::numeric_scalar<T>>(val, is_valid);
     auto& numeric_scalar = static_cast<cudf::numeric_scalar<T>&>(*scalar_ptr);
     return compiled_expr.add_literal(numeric_scalar, std::move(scalar_ptr));
   }
 
   /** Construct an AST literal from a timestamp value */
   template <typename T, std::enable_if_t<cudf::is_timestamp<T>()>* = nullptr>
-  cudf::ast::literal const& operator()(cudf::data_type dtype,
+  cudf::ast::literal const& operator()(cudf::data_type,
                                        bool is_valid,
                                        cudf::jni::ast::compiled_expr& compiled_expr,
                                        jni_serialized_ast& jni_ast) const
   {
-    std::unique_ptr<cudf::scalar> scalar_ptr = cudf::make_timestamp_scalar(dtype);
-    scalar_ptr->set_valid_async(is_valid);
-    if (is_valid) {
-      T val            = jni_ast.read<T>();
-      using ScalarType = cudf::scalar_type_t<T>;
-      static_cast<ScalarType*>(scalar_ptr.get())->set_value(val);
-    }
-
+    T const val = is_valid ? jni_ast.read<T>() : T{};
+    std::unique_ptr<cudf::scalar> scalar_ptr =
+      std::make_unique<cudf::timestamp_scalar<T>>(val, is_valid);
     auto& timestamp_scalar = static_cast<cudf::timestamp_scalar<T>&>(*scalar_ptr);
     return compiled_expr.add_literal(timestamp_scalar, std::move(scalar_ptr));
   }
 
   /** Construct an AST literal from a duration value */
   template <typename T, std::enable_if_t<cudf::is_duration<T>()>* = nullptr>
-  cudf::ast::literal const& operator()(cudf::data_type dtype,
+  cudf::ast::literal const& operator()(cudf::data_type,
                                        bool is_valid,
                                        cudf::jni::ast::compiled_expr& compiled_expr,
                                        jni_serialized_ast& jni_ast) const
   {
-    std::unique_ptr<cudf::scalar> scalar_ptr = cudf::make_duration_scalar(dtype);
-    scalar_ptr->set_valid_async(is_valid);
-    if (is_valid) {
-      T val            = jni_ast.read<T>();
-      using ScalarType = cudf::scalar_type_t<T>;
-      static_cast<ScalarType*>(scalar_ptr.get())->set_value(val);
-    }
-
+    T const val = is_valid ? jni_ast.read<T>() : T{};
+    std::unique_ptr<cudf::scalar> scalar_ptr =
+      std::make_unique<cudf::duration_scalar<T>>(val, is_valid);
     auto& duration_scalar = static_cast<cudf::duration_scalar<T>&>(*scalar_ptr);
     return compiled_expr.add_literal(duration_scalar, std::move(scalar_ptr));
   }
 
   /** Construct an AST literal from a string value */
   template <typename T, std::enable_if_t<std::is_same_v<T, cudf::string_view>>* = nullptr>
-  cudf::ast::literal const& operator()(cudf::data_type dtype,
+  cudf::ast::literal const& operator()(cudf::data_type,
                                        bool is_valid,
                                        cudf::jni::ast::compiled_expr& compiled_expr,
                                        jni_serialized_ast& jni_ast) const
@@ -358,12 +343,9 @@ struct make_literal {
     std::unique_ptr<cudf::scalar> scalar_ptr = [&]() {
       if (is_valid) {
         std::string val = jni_ast.read<std::string>();
-        return std::make_unique<cudf::string_scalar>(val, is_valid);
+        return std::make_unique<cudf::string_scalar>(val, true);
       } else {
-        return std::make_unique<cudf::string_scalar>(
-          cuda::device_buffer<std::byte>{cudf::get_default_stream(),
-                                         cudf::get_current_device_resource_ref()},
-          is_valid);
+        return std::make_unique<cudf::string_scalar>(std::string_view{}, false);
       }
     }();
 
@@ -378,11 +360,10 @@ struct make_literal {
                                        cudf::jni::ast::compiled_expr& compiled_expr,
                                        jni_serialized_ast& jni_ast) const
   {
-    using rep_type = typename T::rep;
-    auto const val = is_valid ? jni_ast.read<rep_type>() : rep_type{};
-    std::unique_ptr<cudf::scalar> scalar_ptr =
-      cudf::make_fixed_point_scalar<T>(val, numeric::scale_type{dtype.scale()});
-    scalar_ptr->set_valid_async(is_valid);
+    using rep_type                           = typename T::rep;
+    auto const val                           = is_valid ? jni_ast.read<rep_type>() : rep_type{};
+    std::unique_ptr<cudf::scalar> scalar_ptr = std::make_unique<cudf::fixed_point_scalar<T>>(
+      val, numeric::scale_type{dtype.scale()}, is_valid);
 
     auto& fixed_point_scalar = static_cast<cudf::fixed_point_scalar<T>&>(*scalar_ptr);
     return compiled_expr.add_literal(fixed_point_scalar, std::move(scalar_ptr));

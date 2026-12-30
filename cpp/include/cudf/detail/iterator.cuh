@@ -346,16 +346,99 @@ template <typename Element>
 struct scalar_value_accessor {
   using ScalarType       = scalar_type_t<Element>;
   using ScalarDeviceType = scalar_device_type_t<Element>;
+
+  static bool can_use_host(scalar const& scalar_value)
+  {
+    CUDF_EXPECTS(type_id_matches_device_storage_type<Element>(scalar_value.type().id()),
+                 "the data type mismatch");
+    if (!scalar_value.has_host_valid()) { return false; }
+    if constexpr (std::is_same_v<Element, int32_t>) {
+      if (scalar_value.type().id() == type_id::DECIMAL32) {
+        return static_cast<fixed_point_scalar<numeric::decimal32> const&>(scalar_value)
+          .has_host_value();
+      }
+    } else if constexpr (std::is_same_v<Element, int64_t>) {
+      if (scalar_value.type().id() == type_id::DECIMAL64) {
+        return static_cast<fixed_point_scalar<numeric::decimal64> const&>(scalar_value)
+          .has_host_value();
+      }
+    } else if constexpr (std::is_same_v<Element, __int128_t>) {
+      if (scalar_value.type().id() == type_id::DECIMAL128) {
+        return static_cast<fixed_point_scalar<numeric::decimal128> const&>(scalar_value)
+          .has_host_value();
+      }
+    }
+    if constexpr (is_fixed_width<Element>()) {
+      return static_cast<ScalarType const&>(scalar_value).has_host_value();
+    } else if constexpr (std::is_same_v<Element, string_view>) {
+      return !scalar_value.host_valid();
+    } else {
+      return false;
+    }
+  }
+
+  static Element extract_host_value(scalar const& scalar_value, bool is_host)
+  {
+    if (!is_host) { return Element{}; }
+    if constexpr (std::is_same_v<Element, int32_t>) {
+      if (scalar_value.type().id() == type_id::DECIMAL32) {
+        return static_cast<fixed_point_scalar<numeric::decimal32> const&>(scalar_value)
+          .host_value();
+      }
+    } else if constexpr (std::is_same_v<Element, int64_t>) {
+      if (scalar_value.type().id() == type_id::DECIMAL64) {
+        return static_cast<fixed_point_scalar<numeric::decimal64> const&>(scalar_value)
+          .host_value();
+      }
+    } else if constexpr (std::is_same_v<Element, __int128_t>) {
+      if (scalar_value.type().id() == type_id::DECIMAL128) {
+        return static_cast<fixed_point_scalar<numeric::decimal128> const&>(scalar_value)
+          .host_value();
+      }
+    }
+    if constexpr (is_fixed_point<Element>()) {
+      auto const& s = static_cast<ScalarType const&>(scalar_value);
+      return Element{numeric::scaled_integer<typename Element::rep>{
+        s.host_value(), numeric::scale_type{scalar_value.type().scale()}}};
+    } else if constexpr (is_fixed_width<Element>()) {
+      return static_cast<ScalarType const&>(scalar_value).host_value();
+    } else {
+      return Element{};
+    }
+  }
+
+  static ScalarDeviceType make_device_view(scalar const& scalar_value, bool is_host)
+  {
+    if (!is_host) {
+      return get_scalar_device_view(static_cast<ScalarType&>(const_cast<scalar&>(scalar_value)));
+    }
+    if constexpr (std::is_same_v<Element, string_view>) {
+      return ScalarDeviceType(scalar_value.type(), nullptr, nullptr, 0);
+    } else {
+      return ScalarDeviceType(scalar_value.type(), nullptr, nullptr);
+    }
+  }
+
+  bool const use_host;
+  bool const host_valid;
+  Element const host_val;
   ScalarDeviceType const dscalar;  ///< scalar device view
 
   scalar_value_accessor(scalar const& scalar_value)
-    : dscalar(get_scalar_device_view(static_cast<ScalarType&>(const_cast<scalar&>(scalar_value))))
+    : use_host(can_use_host(scalar_value)),
+      host_valid(use_host ? scalar_value.host_valid() : false),
+      host_val(extract_host_value(scalar_value, use_host)),
+      dscalar(make_device_view(scalar_value, use_host))
   {
     CUDF_EXPECTS(type_id_matches_device_storage_type<Element>(scalar_value.type().id()),
                  "the data type mismatch");
   }
 
-  __device__ inline Element const operator()(size_type) const { return dscalar.value(); }
+  __device__ inline Element get_value() const { return use_host ? host_val : dscalar.value(); }
+
+  __device__ inline bool get_valid() const { return use_host ? host_valid : dscalar.is_valid(); }
+
+  __device__ inline Element const operator()(size_type) const { return get_value(); }
 };
 
 /**
@@ -423,9 +506,9 @@ struct scalar_optional_accessor : public scalar_value_accessor<Element> {
 
   __device__ inline value_type const operator()(size_type) const
   {
-    if (has_nulls && !super_t::dscalar.is_valid()) { return value_type{cuda::std::nullopt}; }
+    if (has_nulls && !super_t::get_valid()) { return value_type{cuda::std::nullopt}; }
 
-    return Element{super_t::dscalar.value()};
+    return Element{super_t::get_value()};
   }
 
   Nullate has_nulls{};
@@ -447,7 +530,7 @@ struct scalar_pair_accessor : public scalar_value_accessor<Element> {
 
   __device__ inline value_type const operator()(size_type) const
   {
-    return {Element(super_t::dscalar.value()), super_t::dscalar.is_valid()};
+    return {Element(super_t::get_value()), super_t::get_valid()};
   }
 };
 
@@ -472,6 +555,13 @@ struct scalar_representation_pair_accessor : public scalar_value_accessor<Elemen
 
   __device__ inline value_type const operator()(size_type) const
   {
+    if (base::use_host) {
+      if constexpr (is_fixed_point<Element>()) {
+        return {base::host_val.value(), base::host_valid};
+      } else {
+        return {base::host_val, base::host_valid};
+      }
+    }
     return {get_rep(base::dscalar), base::dscalar.is_valid()};
   }
 

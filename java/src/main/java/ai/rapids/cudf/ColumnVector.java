@@ -418,7 +418,14 @@ public final class ColumnVector extends ColumnView {
    * @return - new ColumnVector
    */
   public static ColumnVector fromScalar(Scalar scalar, int rows) {
-    long columnHandle = fromScalar(scalar.getScalarHandle(), rows);
+    long columnHandle;
+    if (scalar.isHostBackedOpen()) {
+      DType st = scalar.getType();
+      columnHandle = fromScalarHost(st.typeId.getNativeId(), st.getScale(), scalar.getHostValid(),
+          scalar.getHostPrimitiveBits(), scalar.getHostBytes(), rows);
+    } else {
+      columnHandle = fromScalar(scalar.getScalarHandle(), rows);
+    }
     return new ColumnVector(columnHandle);
   }
 
@@ -526,6 +533,11 @@ public final class ColumnVector extends ColumnView {
     if (!initialValue.isValid() || !step.isValid()) {
       throw new IllegalArgumentException("nulls are not supported in sequence");
     }
+    if (initialValue.isHostBackedOpen() && step.isHostBackedOpen()) {
+      return new ColumnVector(sequenceHost(
+          initialValue.getType().typeId.getNativeId(), initialValue.getHostPrimitiveBits(),
+          true, step.getType().typeId.getNativeId(), step.getHostPrimitiveBits(), rows));
+    }
     return new ColumnVector(sequence(initialValue.getScalarHandle(), step.getScalarHandle(), rows));
   }
 
@@ -539,6 +551,11 @@ public final class ColumnVector extends ColumnView {
   public static ColumnVector sequence(Scalar initialValue, int rows) {
     if (!initialValue.isValid()) {
       throw new IllegalArgumentException("nulls are not supported in sequence");
+    }
+    if (initialValue.isHostBackedOpen()) {
+      return new ColumnVector(sequenceHost(
+          initialValue.getType().typeId.getNativeId(), initialValue.getHostPrimitiveBits(),
+          false, 0, 0L, rows));
     }
     return new ColumnVector(sequence(initialValue.getScalarHandle(), 0, rows));
   }
@@ -647,6 +664,12 @@ public final class ColumnVector extends ColumnView {
     for(int i = 0; i < columns.length; i++) {
       assert columns[i] != null : "Column vectors passed may not be null";
       columnViews[i] = columns[i].getNativeView();
+    }
+
+    if (separator.isHostBackedOpen() && narep.isHostBackedOpen()) {
+      return new ColumnVector(stringConcatenationHost(columnViews,
+          separator.getHostValid(), separator.getHostBytes(),
+          narep.getHostValid(), narep.getHostBytes(), separateNulls));
     }
 
     return new ColumnVector(stringConcatenation(columnViews, separator.getScalarHandle(),
@@ -818,6 +841,9 @@ public final class ColumnVector extends ColumnView {
 
   private static native long sequence(long initialValue, long step, int rows);
 
+  private static native long sequenceHost(int initTypeId, long initBits,
+      boolean hasStep, int stepTypeId, long stepBits, int rows);
+
   private static native long sequences(long startHandle, long sizeHandle, long stepHandle)
       throws CudfException;
 
@@ -826,6 +852,9 @@ public final class ColumnVector extends ColumnView {
       ByteBuffer offsets) throws CudfException;
 
   private static native long fromScalar(long scalarHandle, int rowCount) throws CudfException;
+
+  private static native long fromScalarHost(int scalarDtype, int scalarScale, boolean scalarValid,
+      long scalarPrimitiveBits, byte[] scalarBytes, int rowCount) throws CudfException;
 
   private static native long makeList(long[] handles, long typeHandle, int scale, long rows)
       throws CudfException;
@@ -863,6 +892,10 @@ public final class ColumnVector extends ColumnView {
    */
   private static native long stringConcatenation(long[] columnViews, long separator, long narep,
                                                  boolean separate_nulls);
+
+  private static native long stringConcatenationHost(long[] columnViews,
+      boolean sepValid, byte[] sepBytes, boolean narepValid, byte[] narepBytes,
+      boolean separate_nulls);
 
   /**
    * Native method to concatenate columns of strings together using a separator specified for each row

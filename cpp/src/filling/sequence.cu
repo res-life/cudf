@@ -46,6 +46,21 @@ struct const_tabulator {
   T __device__ operator()(cudf::size_type i) { return n_init.value() + static_cast<T>(i); }
 };
 
+template <typename T>
+struct host_tabulator {
+  T const init;
+  T const step;
+
+  T __device__ operator()(cudf::size_type i) const { return init + (static_cast<T>(i) * step); }
+};
+
+template <typename T>
+struct host_const_tabulator {
+  T const init;
+
+  T __device__ operator()(cudf::size_type i) const { return init + static_cast<T>(i); }
+};
+
 /**
  * @brief Functor called by the `type_dispatcher` to generate the sequence specified
  * by init and step.
@@ -59,6 +74,17 @@ struct sequence_functor {
                                      cudf::memory_resources mr)
   {
     auto result = make_fixed_width_column(init.type(), size, mask_state::UNALLOCATED, stream, mr);
+    auto const& init_s = static_cast<cudf::scalar_type_t<T> const&>(init);
+    auto const& step_s = static_cast<cudf::scalar_type_t<T> const&>(step);
+    if (init_s.has_host_value() && step_s.has_host_value()) {
+      auto* d_out = result->mutable_view().data<T>();
+      thrust::tabulate(cudf::detail::exec_policy_nosync(stream, mr),
+                       d_out,
+                       d_out + size,
+                       host_tabulator<T>{init_s.host_value(), step_s.host_value()});
+      return result;
+    }
+
     auto result_device_view = mutable_column_device_view::create(*result, stream);
 
     auto n_init =
@@ -84,6 +110,16 @@ struct sequence_functor {
                                      cudf::memory_resources mr)
   {
     auto result = make_fixed_width_column(init.type(), size, mask_state::UNALLOCATED, stream, mr);
+    auto const& init_s = static_cast<cudf::scalar_type_t<T> const&>(init);
+    if (init_s.has_host_value()) {
+      auto* d_out = result->mutable_view().data<T>();
+      thrust::tabulate(cudf::detail::exec_policy_nosync(stream, mr),
+                       d_out,
+                       d_out + size,
+                       host_const_tabulator<T>{init_s.host_value()});
+      return result;
+    }
+
     auto result_device_view = mutable_column_device_view::create(*result, stream);
 
     auto n_init =
