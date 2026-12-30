@@ -151,6 +151,34 @@ __device__ void decode_dict_indices_as_int32(
 }
 
 template <int block_size, bool has_lists_t, copy_mode copy_mode_t, typename state_buf>
+__device__ void decode_boolean_values(auto* s, state_buf* const sb, int start, int end, int t)
+{
+  constexpr int max_batch_size = block_size;
+  int const leaf_level_index   = s->setup.col.max_nesting_depth - 1;
+  auto* const out8    = static_cast<uint8_t*>(s->nesting.nesting_info[leaf_level_index].data_out);
+  int const first_row = s->setup.first_row;
+  int const skipped_leaf_values = s->setup.page.skipped_leaf_values;
+  bool const is_rle             = (s->stream.dict_run == 0);
+  uint8_t const* const src      = s->stream.data_start;
+
+  for (int thread_pos = start + t; thread_pos < end; thread_pos += max_batch_size) {
+    int const dst_pos = [&]() {
+      if constexpr (copy_mode_t == copy_mode::DIRECT) {
+        return thread_pos - first_row;
+      } else {
+        int p = sb->nz_idx[rolling_index<state_buf::nz_buf_size>(thread_pos)];
+        if constexpr (!has_lists_t) { p -= first_row; }
+        return p;
+      }
+    }();
+    int const src_pos = has_lists_t ? (thread_pos + skipped_leaf_values) : thread_pos;
+    out8[dst_pos] =
+      is_rle ? static_cast<uint8_t>(sb->dict_idx[rolling_index<state_buf::dict_buf_size>(src_pos)])
+             : static_cast<uint8_t>((src[src_pos >> 3] >> (src_pos & 7)) & 1u);
+  }
+}
+
+template <int block_size, bool has_lists_t, copy_mode copy_mode_t, typename state_buf>
 __device__ void decode_fixed_width_values(auto* s, state_buf* const sb, int start, int end, int t)
 {
   constexpr int num_warps      = block_size / cudf::detail::warp_size;
@@ -164,6 +192,81 @@ __device__ void decode_fixed_width_values(auto* s, state_buf* const sb, int star
   uint32_t const dtype_len = s->output_cvt.dtype_len;
 
   int const skipped_leaf_values = s->setup.page.skipped_leaf_values;
+  uint32_t const dtype_len_in   = static_cast<uint32_t>(s->output_cvt.dtype_len_in);
+  bool const is_decimal         = s->setup.col.logical_type.has_value() &&
+                          s->setup.col.logical_type->type == LogicalType::DECIMAL;
+  int const first_row         = s->setup.first_row;
+  uint8_t const* const dict_b = s->stream.dict_base;
+  int const dict_bits         = s->stream.dict_bits;
+  uint32_t const dict_size    = s->stream.dict_size;
+
+  // Hoisted block-uniform fast path for 4-byte fixed-width types (INT32, FLOAT, DATE, DECIMAL32).
+  if (dtype_len == 4u && dtype_len_in == 4u && s->output_cvt.ts_scale == 0 &&
+      (dtype == Type::INT32 || dtype == Type::FLOAT) && (!is_decimal || dtype == Type::INT32)) {
+    auto* const out32          = reinterpret_cast<uint32_t*>(data_out);
+    uint8_t const* const src_b = (dict_b != nullptr) ? dict_b : s->stream.data_start;
+    bool const aligned4        = (reinterpret_cast<uintptr_t>(src_b) & 3u) == 0u;
+    auto const* src32          = reinterpret_cast<uint32_t const*>(src_b);
+    uint32_t const num_entries = dict_size >> 2;
+    for (int thread_pos = start + t; thread_pos < end; thread_pos += max_batch_size) {
+      int const dst_pos = [&]() {
+        if constexpr (copy_mode_t == copy_mode::DIRECT) {
+          return thread_pos - first_row;
+        } else {
+          int p = sb->nz_idx[rolling_index<state_buf::nz_buf_size>(thread_pos)];
+          if constexpr (!has_lists_t) { p -= first_row; }
+          return p;
+        }
+      }();
+      int const src_pos = has_lists_t ? (thread_pos + skipped_leaf_values) : thread_pos;
+      uint32_t const idx =
+        (dict_b != nullptr)
+          ? ((dict_bits > 0) ? sb->dict_idx[rolling_index<state_buf::dict_buf_size>(src_pos)] : 0u)
+          : static_cast<uint32_t>(src_pos);
+      uint32_t val = 0u;
+      if (idx < num_entries) {
+        val = aligned4
+                ? src32[idx]
+                : cudf::io::unaligned_load<uint32_t>(src_b + (static_cast<size_t>(idx) << 2));
+      }
+      out32[dst_pos] = val;
+    }
+    return;
+  }
+
+  // Hoisted block-uniform fast path for 8-byte fixed-width types (INT64, DOUBLE, DECIMAL64,
+  // unscaled timestamps).
+  if (dtype_len == 8u && dtype_len_in == 8u && s->output_cvt.ts_scale == 0 &&
+      (dtype == Type::INT64 || dtype == Type::DOUBLE) && (!is_decimal || dtype == Type::INT64)) {
+    auto* const out64          = reinterpret_cast<uint2*>(data_out);
+    uint8_t const* const src_b = (dict_b != nullptr) ? dict_b : s->stream.data_start;
+    bool const aligned8        = (reinterpret_cast<uintptr_t>(src_b) & 7u) == 0u;
+    auto const* src64          = reinterpret_cast<uint2 const*>(src_b);
+    uint32_t const num_entries = dict_size >> 3;
+    for (int thread_pos = start + t; thread_pos < end; thread_pos += max_batch_size) {
+      int const dst_pos = [&]() {
+        if constexpr (copy_mode_t == copy_mode::DIRECT) {
+          return thread_pos - first_row;
+        } else {
+          int p = sb->nz_idx[rolling_index<state_buf::nz_buf_size>(thread_pos)];
+          if constexpr (!has_lists_t) { p -= first_row; }
+          return p;
+        }
+      }();
+      int const src_pos = has_lists_t ? (thread_pos + skipped_leaf_values) : thread_pos;
+      uint32_t const idx =
+        (dict_b != nullptr)
+          ? ((dict_bits > 0) ? sb->dict_idx[rolling_index<state_buf::dict_buf_size>(src_pos)] : 0u)
+          : static_cast<uint32_t>(src_pos);
+      uint2 val{0u, 0u};
+      if (idx < num_entries) {
+        val = aligned8 ? src64[idx]
+                       : cudf::io::unaligned_load<uint2>(src_b + (static_cast<size_t>(idx) << 3));
+      }
+      out64[dst_pos] = val;
+    }
+    return;
+  }
 
   // decode values
   int thread_pos = start + t;
@@ -530,71 +633,98 @@ __device__ int update_validity_and_row_indices_flat(
 
   int const valid_map_offset = ni.valid_map_offset;
 
-  __syncthreads();
+  // Double-buffered warp counts and validity masks allow one barrier per batch and let full
+  // batches write interior aligned bitmask words without global atomics, leaving only the two
+  // partial boundary words atomic when the starting bit offset is unaligned.
+  __shared__ int warp_counts[2][num_warps];
+  __shared__ uint32_t warp_masks[2][num_warps];
+  constexpr int warp_bits  = cudf::detail::warp_size;
+  int const warp_id        = t / warp_bits;
+  int const lane           = t % warp_bits;
+  uint32_t const lane_mask = (1u << lane) - 1u;
+  int buf_idx              = 0;
 
   while (value_count < capped_target_value_count) {
-    int const batch_size = min(max_batch_size, capped_target_value_count - value_count);
-
-    int const thread_value_count = t;
-    int const block_value_count  = batch_size;
-
-    // compute our row index, whether we're in row bounds, and validity
-    // This ASSUMES that s->progress.row_index_lower_bound is always -1!
-    // Its purpose is to handle rows than span page boundaries, which only happen for lists.
-    int const row_index     = thread_value_count + value_count;
+    int const batch_size    = min(max_batch_size, capped_target_value_count - value_count);
+    int const row_index     = t + value_count;
     int const in_row_bounds = (row_index < last_row);
-
-    // use definition level & row bounds to determine if is valid
-    int const is_valid =
-      ((t >= batch_size) || !in_row_bounds) ? 0 : ((def[value_count + t] > 0) ? 1 : 0);
-
-    // thread and block validity count
-    using block_scan = cub::BlockScan<int, decode_block_size>;
-    __shared__ typename block_scan::TempStorage scan_storage;
-    int thread_valid_count, block_valid_count;
-    block_scan(scan_storage).ExclusiveSum(is_valid, thread_valid_count, block_valid_count);
+    int const is_valid = ((t >= batch_size) || !in_row_bounds) ? 0 : ((def[row_index] > 0) ? 1 : 0);
     uint32_t const warp_validity_mask = ballot(is_valid);
 
-    // validity is processed per-warp
-    //
-    // nested schemas always read and write to the same bounds (that is, read and write
-    // positions are already pre-bounded by first_row/num_rows). flat schemas will start reading
-    // at the first value, even if that is before first_row, because we cannot trivially jump to
-    // the correct position to start reading. since we are about to write the validity vector
-    // here we need to adjust our computed mask to take into account the write row bounds.
-    bool const in_write_row_bounds     = in_row_bounds && (row_index >= first_row);
-    int const in_write_row_bounds_mask = ballot(in_write_row_bounds);
-    // NOTE: The below CANNOT be std::countr_zero(), because for zero start must be 0 not 32
-    int const write_start = __ffs(in_write_row_bounds_mask) - 1;  // first bit in the warp to store
-    // lane 0 from each warp writes out validity
-    if ((write_start >= 0) && ((t % cudf::detail::warp_size) == 0)) {
-      int const vindex     = value_count + thread_value_count;  // absolute input value index
-      int const bit_offset = (valid_map_offset + vindex + write_start) -
-                             first_row;  // absolute bit offset into the output validity map
-      int const write_end =
-        cudf::detail::warp_size - __clz(in_write_row_bounds_mask);  // last bit in the warp to store
-      int const bit_count = write_end - write_start;
-
-      store_validity(bit_offset, ni.valid_map, warp_validity_mask >> write_start, bit_count);
+    if (lane == 0) {
+      warp_counts[buf_idx][warp_id] = cuda::std::popcount(warp_validity_mask);
+      warp_masks[buf_idx][warp_id]  = warp_validity_mask;
     }
 
-    if (t == 0) { ni.null_count += block_value_count - block_valid_count; }
+    bool const full_write_batch = (batch_size == max_batch_size) && (value_count >= first_row) &&
+                                  (value_count + max_batch_size <= last_row);
 
-    // output offset
-    if (is_valid) {
-      int const dst_pos = value_count + thread_value_count;
-      int const src_pos = valid_count + thread_valid_count;
-
-      sb->nz_idx[rolling_index<state_buf::nz_buf_size>(src_pos)] = dst_pos;
+    if (!full_write_batch) {
+      bool const in_write_row_bounds     = in_row_bounds && (row_index >= first_row);
+      int const in_write_row_bounds_mask = ballot(in_write_row_bounds);
+      int const write_start              = __ffs(in_write_row_bounds_mask) - 1;
+      if ((write_start >= 0) && (lane == 0)) {
+        int const bit_offset = (valid_map_offset + value_count + t + write_start) - first_row;
+        int const write_end  = warp_bits - __clz(in_write_row_bounds_mask);
+        store_validity(
+          bit_offset, ni.valid_map, warp_validity_mask >> write_start, write_end - write_start);
+      }
     }
 
-    // update stuff
-    value_count += block_value_count;
-    valid_count += block_valid_count;
-
-    // Required before the next iteration reuses `scan_storage`: CUB needs a barrier between the
-    // last read of a collective's TempStorage and its reuse.
     __syncthreads();
+
+    if (full_write_batch && (lane == 0)) {
+      int const bit_base  = (valid_map_offset + value_count) - first_row;
+      int const word_base = bit_base / warp_bits;
+      int const bit_shift = bit_base % warp_bits;
+      if (bit_shift == 0) {
+        ni.valid_map[word_base + warp_id] = warp_validity_mask;
+      } else if (warp_id > 0) {
+        uint32_t const prev_mask = warp_masks[buf_idx][warp_id - 1];
+        ni.valid_map[word_base + warp_id] =
+          __funnelshift_r(prev_mask, warp_validity_mask, warp_bits - bit_shift);
+      } else {
+        // Update partial boundary words [bit_shift..32) of word_base and [0..bit_shift) of
+        // word_base + num_warps atomically because neighboring pages or batches may own the
+        // complementary bit ranges.
+        uint32_t const bits_lo = static_cast<uint32_t>(warp_bits - bit_shift);
+        uint32_t const mask_lo = ((1u << bits_lo) - 1u) << bit_shift;
+        auto first_word =
+          cuda::atomic_ref<bitmask_type, cuda::thread_scope_device>(ni.valid_map[word_base]);
+        first_word.fetch_and(~mask_lo, cuda::std::memory_order_relaxed);
+        first_word.fetch_or((warp_validity_mask << bit_shift) & mask_lo,
+                            cuda::std::memory_order_relaxed);
+
+        uint32_t const mask_hi = (1u << bit_shift) - 1u;
+        auto last_word         = cuda::atomic_ref<bitmask_type, cuda::thread_scope_device>(
+          ni.valid_map[word_base + num_warps]);
+        last_word.fetch_and(~mask_hi, cuda::std::memory_order_relaxed);
+        last_word.fetch_or((warp_masks[buf_idx][num_warps - 1] >> bits_lo) & mask_hi,
+                           cuda::std::memory_order_relaxed);
+      }
+    }
+
+    int warp_prefix       = 0;
+    int block_valid_count = 0;
+#pragma unroll
+    for (int w = 0; w < num_warps; ++w) {
+      int const wc = warp_counts[buf_idx][w];
+      if (w < warp_id) { warp_prefix += wc; }
+      block_valid_count += wc;
+    }
+
+    if (t == 0) { ni.null_count += batch_size - block_valid_count; }
+
+    if (is_valid) {
+      int const thread_valid_count =
+        warp_prefix + cuda::std::popcount(warp_validity_mask & lane_mask);
+      int const src_pos                                          = valid_count + thread_valid_count;
+      sb->nz_idx[rolling_index<state_buf::nz_buf_size>(src_pos)] = row_index;
+    }
+
+    value_count += batch_size;
+    valid_count += block_valid_count;
+    buf_idx ^= 1;
   }
 
   if (t == 0) {
@@ -853,29 +983,6 @@ __device__ int update_validity_and_row_indices_lists(int32_t target_value_count,
   return max_depth_valid_count;
 }
 
-template <typename state_buf, typename thread_group>
-inline __device__ void bool_plain_decode(auto* s,
-                                         state_buf* sb,
-                                         int target_pos,
-                                         thread_group const& group)
-{
-  int const pos = s->progress.dict_pos;
-  int const t   = group.thread_rank();
-  // Ensure all threads have the dict_pos
-  group.sync();
-
-  for (auto bit_pos = pos + t; bit_pos < target_pos; bit_pos += group.size()) {
-    int const byte_offset       = bit_pos >> 3;
-    int const bit_in_byte_index = bit_pos & 7;
-
-    uint8_t const* const read_from = s->stream.data_start + byte_offset;
-    bool const read_bit            = (*read_from) & (1 << bit_in_byte_index);
-
-    int const write_to_index     = rolling_index<state_buf::dict_buf_size>(bit_pos);
-    sb->dict_idx[write_to_index] = read_bit;
-  }
-}
-
 template <int rolling_buf_size, typename stream_type>
 __device__ int skip_decode(stream_type& parquet_stream, int num_to_skip, int t)
 {
@@ -913,13 +1020,7 @@ __device__ void skip_ahead_in_decoding(auto* s,
   int const t      = block.thread_rank();
 
   auto skip_bools = [&](int num_to_skip) {
-    if (bools_are_rle_stream) {
-      skip_decode<rolling_buf_size>(bool_stream, num_to_skip, t);
-    } else {
-      if (t == 0) { s->progress.dict_pos = num_to_skip; }
-      // For non-lists don't sync: we'll sync at the end of the lambda instead
-      if constexpr (has_lists_t) { block.sync(); }
-    }
+    if (bools_are_rle_stream) { skip_decode<rolling_buf_size>(bool_stream, num_to_skip, t); }
   };
 
   if constexpr (has_lists_t) {
@@ -1071,7 +1172,8 @@ CUDF_HOST_DEVICE constexpr bool is_split_decode()
  * @param error_code Error code to set if an error is encountered
  */
 template <typename level_t, int decode_block_size_t, decode_kernel_mask kernel_mask_t>
-CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
+CUDF_KERNEL void __launch_bounds__(
+  decode_block_size_t, (decode_block_size_t >= 512) ? 2 : ((decode_block_size_t >= 256) ? 4 : 8))
   decode_page_data_generic(PageInfo* pages,
                            device_span<ColumnChunkDesc const> chunks,
                            size_t min_row,
@@ -1090,8 +1192,8 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
     (static_cast<uint32_t>(kernel_mask_t) & STRINGS_MASK_NON_DELTA) != 0;
   constexpr bool is_dict_int32_t = is_dict_int32_output<kernel_mask_t>();
 
-  constexpr int rolling_buf_size    = decode_block_size_t * 2;
-  constexpr int rle_run_buffer_size = rle_stream_required_run_buffer_size<decode_block_size_t>();
+  constexpr int rolling_buf_size =
+    (decode_block_size_t >= 256) ? (decode_block_size_t * 4) : (decode_block_size_t * 2);
 
   __shared__ __align__(16) full_page_decode_state state_g;
   constexpr bool use_dict_buffers = has_dict_t || has_bools_t;
@@ -1128,26 +1230,11 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
 
   bool const process_nulls = should_process_nulls(s);
 
-  // shared buffer. all shared memory is suballocated out of here
-  constexpr int rle_run_buffer_bytes =
-    cuda::round_up(rle_run_buffer_size * sizeof(rle_run), size_t{16});
-  constexpr int shared_buf_size = cuda::std::max(
-    1, rle_run_buffer_bytes * (static_cast<int>(has_dict_t) + static_cast<int>(has_bools_t)));
-  __shared__ __align__(16) uint8_t shared_buf[shared_buf_size];
-
-  // setup all shared memory buffers
-  int shared_offset = 0;
-
-  auto dict_runs = reinterpret_cast<rle_run*>(shared_buf + shared_offset);
-  if constexpr (has_dict_t) { shared_offset += rle_run_buffer_bytes; }
-
-  auto bool_runs = reinterpret_cast<rle_run*>(shared_buf + shared_offset);
-
   // get the level data
   auto* const def = reinterpret_cast<level_t*>(pp->lvl_decode_buf[level_type::DEFINITION]);
   auto* const rep = reinterpret_cast<level_t*>(pp->lvl_decode_buf[level_type::REPETITION]);
 
-  rle_stream<uint32_t, decode_block_size_t, rolling_buf_size> dict_stream{dict_runs};
+  rle_stream_chunked<uint32_t, decode_block_size_t, rolling_buf_size, 0> dict_stream{};
   if constexpr (has_dict_t) {
     dict_stream.init(block,
                      s->stream.dict_bits,
@@ -1158,7 +1245,7 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
   }
 
   // Use dictionary stream memory for bools
-  rle_stream<uint32_t, decode_block_size_t, rolling_buf_size> bool_stream{bool_runs};
+  rle_stream_chunked<uint32_t, decode_block_size_t, rolling_buf_size, 0> bool_stream{};
   bool bools_are_rle_stream = (s->stream.dict_run == 0);
   if constexpr (has_bools_t) {
     if (bools_are_rle_stream) {
@@ -1263,12 +1350,8 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
     } else if constexpr (has_bools_t) {
       if (bools_are_rle_stream) {
         bool_stream.decode_next(t, next_valid_count - valid_count);
-      } else {
-        auto const target_pos = next_valid_count + s->setup.page.skipped_leaf_values;
-        bool_plain_decode(s, sb, target_pos, block);
-        if (t == 0) { s->progress.dict_pos = target_pos; }
+        block.sync();
       }
-      block.sync();
     }
 
     auto decode_values = [&]<copy_mode copy_mode_t>() {
@@ -1281,6 +1364,9 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
         string_output_offset =
           decode_strings<decode_block_size_t, has_dict_t, has_lists_t, split_decode_t, copy_mode_t>(
             s, sb, valid_count, next_valid_count, t, str_offsets, string_output_offset);
+      } else if constexpr (has_bools_t) {
+        decode_boolean_values<decode_block_size_t, has_lists_t, copy_mode_t>(
+          s, sb, valid_count, next_valid_count, t);
       } else if constexpr (split_decode_t) {
         decode_fixed_width_split_values<decode_block_size_t, has_lists_t, copy_mode_t>(
           s, sb, valid_count, next_valid_count, t);
@@ -1413,7 +1499,7 @@ void decode_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
 
   switch (kernel_mask) {
     case decode_kernel_mask::FIXED_WIDTH_NO_DICT:
-      launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::FIXED_WIDTH_NO_DICT>{});
+      launch_kernel(int_tag_t<512>{}, kernel_tag_t<decode_kernel_mask::FIXED_WIDTH_NO_DICT>{});
       break;
     case decode_kernel_mask::FIXED_WIDTH_NO_DICT_NESTED:
       launch_kernel(int_tag_t<128>{},
@@ -1423,7 +1509,7 @@ void decode_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::FIXED_WIDTH_NO_DICT_LIST>{});
       break;
     case decode_kernel_mask::FIXED_WIDTH_DICT:
-      launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::FIXED_WIDTH_DICT>{});
+      launch_kernel(int_tag_t<512>{}, kernel_tag_t<decode_kernel_mask::FIXED_WIDTH_DICT>{});
       break;
     case decode_kernel_mask::FIXED_WIDTH_DICT_NESTED:
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::FIXED_WIDTH_DICT_NESTED>{});
@@ -1432,7 +1518,7 @@ void decode_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::FIXED_WIDTH_DICT_LIST>{});
       break;
     case decode_kernel_mask::BYTE_STREAM_SPLIT_FIXED_WIDTH_FLAT:
-      launch_kernel(int_tag_t<128>{},
+      launch_kernel(int_tag_t<512>{},
                     kernel_tag_t<decode_kernel_mask::BYTE_STREAM_SPLIT_FIXED_WIDTH_FLAT>{});
       break;
     case decode_kernel_mask::BYTE_STREAM_SPLIT_FIXED_WIDTH_NESTED:
@@ -1444,7 +1530,7 @@ void decode_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
                     kernel_tag_t<decode_kernel_mask::BYTE_STREAM_SPLIT_FIXED_WIDTH_LIST>{});
       break;
     case decode_kernel_mask::BOOLEAN:
-      launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::BOOLEAN>{});
+      launch_kernel(int_tag_t<512>{}, kernel_tag_t<decode_kernel_mask::BOOLEAN>{});
       break;
     case decode_kernel_mask::BOOLEAN_NESTED:
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::BOOLEAN_NESTED>{});
@@ -1453,7 +1539,7 @@ void decode_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::BOOLEAN_LIST>{});
       break;
     case decode_kernel_mask::STRING:
-      launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::STRING>{});
+      launch_kernel(int_tag_t<256>{}, kernel_tag_t<decode_kernel_mask::STRING>{});
       break;
     case decode_kernel_mask::STRING_NESTED:
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::STRING_NESTED>{});
@@ -1462,7 +1548,7 @@ void decode_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::STRING_LIST>{});
       break;
     case decode_kernel_mask::STRING_DICT:
-      launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::STRING_DICT>{});
+      launch_kernel(int_tag_t<256>{}, kernel_tag_t<decode_kernel_mask::STRING_DICT>{});
       break;
     case decode_kernel_mask::STRING_DICT_NESTED:
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::STRING_DICT_NESTED>{});
@@ -1471,7 +1557,7 @@ void decode_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::STRING_DICT_LIST>{});
       break;
     case decode_kernel_mask::STRING_STREAM_SPLIT:
-      launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::STRING_STREAM_SPLIT>{});
+      launch_kernel(int_tag_t<256>{}, kernel_tag_t<decode_kernel_mask::STRING_STREAM_SPLIT>{});
       break;
     case decode_kernel_mask::STRING_STREAM_SPLIT_NESTED:
       launch_kernel(int_tag_t<128>{},
@@ -1481,7 +1567,7 @@ void decode_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::STRING_STREAM_SPLIT_LIST>{});
       break;
     case decode_kernel_mask::DICT_INT32:
-      launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::DICT_INT32>{});
+      launch_kernel(int_tag_t<512>{}, kernel_tag_t<decode_kernel_mask::DICT_INT32>{});
       break;
     default: CUDF_EXPECTS(false, "Kernel type not handled by this function"); break;
   }
