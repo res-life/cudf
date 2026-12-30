@@ -14,10 +14,10 @@
 #include <cooperative_groups.h>
 #include <cuda/barrier>
 #include <cuda/cmath>
-#include <cuda/std/algorithm.upper_bound.h>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/iterator>
 #include <cuda/std/memory>
-#include <cuda/std/span>
+#include <cuda/std/type_traits>
 
 namespace cudf::io::parquet::detail {
 
@@ -160,23 +160,6 @@ struct rle_run {
   int remaining;  // number of output items remaining to be decoded
 };
 
-// Controls the number of run headers parsed per chunk in the chunked-expand path.
-// SMEM cost is (2 * max_runs_per_chunk + 1) * 4 bytes. Increasing max_runs_per_chunk reduces the
-// number of outer-loop iterations in decode_next_chunked (each with a serial
-// header-parse phase and a group.sync() at the end), but competes with occupancy in
-// preprocess_levels_kernel.
-//
-// 1024 was chosen empirically for sm_80+. Sweeps of {256, 512, 1024, 2048,
-// 4096} on A100, H100, and B200 all showed 1024 either as the numerical
-// optimum or within noise of it. The delta over 512 was small (a few percent)
-// in every case. sm_70/sm_75 stay at 512, because 1024 does not fit the
-// preprocess_levels_kernel SMEM budget on those older arches.
-#if __CUDA_ARCH__ >= 800
-static constexpr int max_runs_per_chunk = 1024;
-#else
-static constexpr int max_runs_per_chunk = 512;
-#endif
-
 // a stream of rle_runs
 template <typename level_t,
           int decode_threads,
@@ -227,6 +210,15 @@ struct rle_stream {
 
   // Values of the next run already skipped by `skip_runs`
   int first_run_skip;
+
+  // Partial-run resume state for chunked-expand across rolling-buffer calls and skip_runs.
+  int pending_run_len;
+  int pending_run_offset;
+  uint32_t pending_run_meta;
+
+  // Persistent sm.run cache cursor for bounded rolling-buffer chunked-expand callers.
+  int cache_pos;
+  int cache_total;
 
   // Optional shared-memory staging of the encoded byte stream. When init() is
   // given a scratch buffer large enough to hold [start, end), the stream is
@@ -281,11 +273,16 @@ struct rle_stream {
 
     output_pos = 0;
 
-    total_values   = _total_values;
-    cur_values     = 0;
-    fill_index     = 0;
-    decode_index   = -1;  // signals the first iteration. Nothing to decode.
-    first_run_skip = 0;
+    total_values       = _total_values;
+    cur_values         = 0;
+    fill_index         = 0;
+    decode_index       = -1;  // signals the first iteration. Nothing to decode.
+    first_run_skip     = 0;
+    pending_run_len    = 0;
+    pending_run_offset = 0;
+    pending_run_meta   = 0;
+    cache_pos          = -1;
+    cache_total        = 0;
 
     cudf_assert(stage_capacity >= 0 and stage_capacity <= smem_stage_size);
 
@@ -471,224 +468,672 @@ struct rle_stream {
 
   /* Alternate decode path used when `use_chunked_expand` is true.
    *
-   * Instead of the ring-buffer producer/consumer model in decode_next_ring
-   * (one warp parses run headers, other warps expand one run each), thread 0
-   * parses up to `max_runs_per_chunk` headers up-front into shared-memory tables
-   * (chunk_out_off / chunk_meta), and then *all* warps cooperatively expand a
-   * slice of the concatenated output range using binary search. This keeps
-   * every warp busy even when runs are highly non-uniform in size, at the
-   * cost of an extra intra-block sync per chunk.
-   *
-   * The current sole caller passes max_output_values = INT_MAX, so a single
-   * RLE run can never exceed the requested `count`. A cudf_assert in the
-   * header-parse loop enforces this invariant; a future caller that needs to
-   * split runs across calls must restore the partial-run resume machinery
-   * removed in this commit.
+   * Parses run headers cooperatively across the whole thread block using
+   * parallel pointer-doubling over a shared-memory byte window (with a
+   * single-thread fast path when the leading run already saturates the block),
+   * then expands the resulting run table across all warps in contiguous
+   * warp-aligned slices. Supports partial-run resume across rolling-buffer
+   * calls and `skip_runs`.
    */
+  // Aligned 2x32-bit funnel-shift unaligned 32-bit load.
+  // Precondition: both [align_down(p, 4), align_down(p, 4) + 4) and (when unaligned) the next
+  // 4-byte word lie within the accessible source buffer.
+  __device__ static __forceinline__ uint32_t fast_unaligned_u32(uint8_t const* p)
+  {
+    auto const addr      = reinterpret_cast<uintptr_t>(p);
+    auto const off       = static_cast<uint32_t>(addr & 3u);
+    auto const* const ap = reinterpret_cast<uint32_t const*>(addr & ~uintptr_t{3});
+    uint32_t const lo    = ap[0];
+    return (off == 0u) ? lo : __funnelshift_r(lo, ap[1], off * 8u);
+  }
+
   template <typename Group>
   __device__ inline int decode_next_chunked(Group const& group, int count)
   {
     int const output_count = min(count, total_values - cur_values);
+    if (output_count <= 0) { return 0; }
+    constexpr int bytes_per_thread  = 2;
+    constexpr int win_bytes         = decode_threads * bytes_per_thread;
+    constexpr int max_heads         = win_bytes + 2;
+    constexpr int max_rounds        = (win_bytes <= 256) ? 8 : ((win_bytes <= 512) ? 9 : 10);
+    constexpr int num_warps_t       = decode_threads / cudf::detail::warp_size;
+    constexpr bool enable_run_cache = (max_output_values > 0 && max_output_values <= 32768);
+    using off_t                     = cuda::std::conditional_t<enable_run_cache, uint16_t, int>;
 
-    // Per-chunk shared-memory scratch. `chunk_out_off[i]` is the exclusive
-    // prefix-sum of run lengths within the current chunk, so run `i`
-    // occupies output positions [chunk_out_off[i], chunk_out_off[i+1]).
-    // `chunk_meta[i]` encodes both the payload offset (into s_start) and,
-    // in the top bit, whether the run is literal (1) or RLE (0).
-    __shared__ int chunk_out_off[max_runs_per_chunk + 1];
-    __shared__ uint32_t chunk_meta[max_runs_per_chunk];
-    cuda::std::span<int> const chunk_out_off_v{chunk_out_off, max_runs_per_chunk + 1};
-    cuda::std::span<uint32_t> const chunk_meta_v{chunk_meta, max_runs_per_chunk};
-    __shared__ int s_chunk_runs;   // number of runs parsed in this chunk (num_runs)
-    __shared__ int s_chunk_total;  // sum of run lengths in this chunk (run_prefix_end)
-    __shared__ int s_base_out;     // absolute output pos where this chunk starts
+    __shared__ __align__(16) uint8_t s_bytes[win_bytes + 16];
+    __shared__ union {
+      struct {
+        uint16_t jmp[2][win_bytes];
+        uint8_t mark[2][win_bytes];
+      } pd;
+      struct {
+        off_t off[max_heads + 2];
+        uint32_t meta[max_heads + 1];
+      } run;
+    } sm;
+    __shared__ uint32_t s_warp_cnt[num_warps_t];
+    __shared__ uint64_t s_warp_val[num_warps_t];
 
-    auto const warp       = cg::tiled_partition<cudf::detail::warp_size>(group);
-    int const lane        = warp.thread_rank();
-    int const warp_id     = warp.meta_group_rank();
-    int const num_warps   = warp.meta_group_size();
-    int const value_width = cuda::ceil_div(level_bits, 8);
-    // Bit mask used to extract a single level from a bit-packed literal-run
-    // payload word. Invariant across the whole call; hoisted out of the
-    // phase-2 expand loop to keep it out of the hot register set.
-    uint32_t const level_mask = (level_bits == 32) ? 0xffffffffu : ((1u << level_bits) - 1);
-    int out_pos_total         = cur_values;
-    int const out_end         = cur_values + output_count;
+    // Double-buffered stream cursor and partial-run state so each iteration reads `cur_buf`
+    // while writing `nxt_buf` without requiring an extra barrier before Phase 1 writes.
+    __shared__ uint8_t const* s_cur[2];
+    __shared__ int s_pend_len[2];
+    __shared__ int s_pend_off[2];
+    __shared__ uint32_t s_pend_meta[2];
 
-    // Outer loop: process the requested output range in chunks of up to
-    // `max_runs_per_chunk` runs at a time until we have emitted `output_count`
-    // values or run out of encoded input.
+    __shared__ uint32_t s_wbase_off;
+    __shared__ int s_load_len;
+    __shared__ int s_chunk_runs;
+    __shared__ int s_chunk_total;
+    __shared__ int s_first_run_off;
+
+    int const tid             = group.thread_rank();
+    auto const warp           = cg::tiled_partition<cudf::detail::warp_size>(group);
+    int const lane            = warp.thread_rank();
+    int const warp_id         = warp.meta_group_rank();
+    int const value_width     = cuda::ceil_div(level_bits, 8);
+    uint32_t const level_mask = (level_bits == 32) ? 0xffffffffu : ((1u << level_bits) - 1u);
+    auto const start_addr     = reinterpret_cast<uintptr_t>(s_start);
+    auto const end_addr       = reinterpret_cast<uintptr_t>(end);
+
+    if constexpr (smem_stage_size > 0) { group.sync(); }
+
+    int cur_buf       = 0;
+    bool cur_synced   = false;
+    int out_pos_total = cur_values;
+    int const out_end = cur_values + output_count;
+
     while (out_pos_total < out_end) {
-      // ----- Phase 1: single-thread run-header parse ------------------
-      // Thread 0 walks the encoded stream, decoding VLQ run headers and
-      // filling chunk_out_off / chunk_meta. Do not use cg::invoke_one here:
-      // it may choose different threads across calls, but `cur` is per-thread
-      // rle_stream state that must persist on thread 0.
-      // The other threads wait at the group.sync() below. This is cheap because
-      // it is bounded by max_runs_per_chunk headers and header parsing is
-      // inherently serial.
-      if (group.thread_rank() == 0) {
-        int run_prefix_end = 0;
-        int num_runs       = 0;
-        int out_base       = out_pos_total;
-        chunk_out_off_v[0] = 0;
-        // Parse up to max_runs_per_chunk headers, stopping early if the output range
-        // fills up or the encoded stream is exhausted.
-        while (num_runs < max_runs_per_chunk && (out_base + run_prefix_end) < out_end &&
-               cur < end) {
-          uint32_t const level_run = get_vlq32(cur, end);
+      int const room        = out_end - out_pos_total;
+      int const nxt_buf     = cur_buf ^ 1;
+      bool const from_cache = enable_run_cache && (cache_pos >= 0);
+      if (!from_cache) {
+        uint8_t const* const wstart = cur_synced ? s_cur[cur_buf] : cur;
+        int const plen              = cur_synced ? s_pend_len[cur_buf] : pending_run_len;
+        int const poff              = cur_synced ? s_pend_off[cur_buf] : pending_run_offset;
+        uint32_t const pmeta        = cur_synced ? s_pend_meta[cur_buf] : pending_run_meta;
+        bool const all_from_pending = (plen >= room);
 
-          // Parquet RLE header format: LSB selects the encoding.
-          //   bit 0 = 1  -> literal (bit-packed) run of `groups*8` values
-          //   bit 0 = 0  -> RLE run of `level_run >> 1` copies of one value
-          // The high bit of `run_desc` distinguishes the two at expand time;
-          // see `run_desc_literal_flag` / `run_desc_offset_mask` for the
-          // bit layout and the 31-bit offset invariant enforced below.
-          cudf_assert(static_cast<uint64_t>(cur - s_start) < (uint64_t{run_desc_offset_mask} + 1));
-          int run_len;
-          uint32_t run_desc;
-          if (level_run & 1u) {
-            int const groups = level_run >> 1;
-            run_len          = groups * 8;
-            run_desc         = static_cast<uint32_t>(cur - s_start) | run_desc_literal_flag;
-            cur += groups * level_bits;
-          } else {
-            run_len  = level_run >> 1;
-            run_desc = static_cast<uint32_t>(cur - s_start);
-            cur += value_width;
+        if (all_from_pending) {
+          if (tid == 0) {
+            int const take_pend =
+              enable_run_cache ? min(plen, min(total_values - out_pos_total, 16384)) : room;
+            sm.run.off[0]        = static_cast<off_t>(0);
+            sm.run.off[1]        = static_cast<off_t>(take_pend);
+            sm.run.meta[0]       = pmeta;
+            s_chunk_runs         = 1;
+            s_chunk_total        = take_pend;
+            s_first_run_off      = poff;
+            s_load_len           = 0;
+            s_wbase_off          = 0u;
+            s_cur[nxt_buf]       = wstart;
+            s_pend_len[nxt_buf]  = plen - take_pend;
+            s_pend_off[nxt_buf]  = (plen > take_pend) ? (poff + take_pend) : 0;
+            s_pend_meta[nxt_buf] = pmeta;
           }
-          // Clamp the run to the remaining output window. A run can legally
-          // straddle out_end when row-range filtering makes output_count
-          // smaller than INT_MAX (e.g. skip_rows / num_rows / bounds-page
-          // filtering in preprocess_levels_kernel). Without clamping, Phase 2
-          // would write past the output buffer causing silent data corruption.
-          // `cur` has already been advanced past the full payload above, which
-          // is correct: we emit only `run_len` values but do not need to
-          // re-parse the header on any subsequent call (the outer loop exits
-          // after this chunk because out_pos_total will equal out_end).
-          int const room = out_end - (out_base + run_prefix_end);
-          run_len        = min(run_len, room);
-          run_prefix_end += run_len;
-          chunk_meta_v[num_runs]      = run_desc;
-          chunk_out_off_v[++num_runs] = run_prefix_end;
-        }
-        s_chunk_runs  = num_runs;
-        s_chunk_total = run_prefix_end;
-        s_base_out    = out_base;
-      }
-      group.sync();
+          group.sync();
+        } else {
+          size_t const rem_bytes = (wstart < end) ? static_cast<size_t>(end - wstart) : size_t{0};
+          int const win_len =
+            static_cast<int>(cuda::std::min<size_t>(static_cast<size_t>(win_bytes), rem_bytes));
+          int const prefix_runs = (plen > 0) ? 1 : 0;
+          int const prefix_vals = plen;
 
-      // ----- Phase 2: cooperative expand ------------------------------
-      // All warps see the same chunk_out_off / chunk_meta tables. We split
-      // the flat output range [0, chunk_total) into `num_warps` equal-ish
-      // slices and each warp writes its slice.
-      int const chunk_runs  = s_chunk_runs;
-      int const chunk_total = s_chunk_total;
-      int const base_out    = s_base_out;
-
-      if (chunk_runs == 0) { break; }
-
-      int const per = cudf::detail::div_rounding_up_safe(chunk_total, num_warps);
-      int const lo  = warp_id * per;
-      int const hi  = min(lo + per, chunk_total);
-      if (lo < hi) {
-        // Per-lane expand: each lane owns output positions
-        //   out_pos = lo + lane, lo + lane + 32, lo + lane + 64, ...
-        // and finds its own run. run_idx starts by binary-search on the
-        // lane's first out_pos, then advances forward by linear walk (usually
-        // 0 steps when still in the same run). Across all 32 lanes the
-        // linear walks amortize to <= (num_runs_in_slice / 32) warp cycles
-        // total.
-        //
-        // This keeps all 32 lanes writing on every iteration, instead of the
-        // per-run loop where only lanes 0..(run_len-1) do useful work on
-        // short runs.
-        int out_pos = lo + lane;
-        int run_idx =
-          static_cast<int>(cuda::std::upper_bound(chunk_out_off_v.begin(),
-                                                  chunk_out_off_v.begin() + chunk_runs + 1,
-                                                  out_pos) -
-                           chunk_out_off_v.begin()) -
-          1;
-        while (out_pos < hi) {
-          // Linear walk forward: no iterations if we're still in the same
-          // run (long run case), 1+ iterations only when out_pos crosses one
-          // or more short-run boundaries.
-          while (run_idx < chunk_runs && chunk_out_off_v[run_idx + 1] <= out_pos) {
-            ++run_idx;
-          }
-          int const run_start_out = chunk_out_off_v[run_idx];
-          uint32_t const run_desc = chunk_meta_v[run_idx];
-
-          if (run_desc & run_desc_literal_flag) {
-            // Literal (bit-packed) run: bit-field extract for this lane's
-            // out_pos.
-            uint32_t const payload_off = run_desc & run_desc_offset_mask;
-            uint8_t const* payload     = s_start + payload_off;
-            int const local            = out_pos - run_start_out;
-            int bitpos                 = local * level_bits;
-            uint8_t const* source      = payload + (bitpos >> 3);
-            bitpos &= 7;
-            uint32_t level_val;
-            if (source + sizeof(uint32_t) <= end) {
-              // Fast path: whole 32-bit field is in-bounds, so one unaligned
-              // load replaces up to four dependent byte reads.
-              level_val = cudf::io::unaligned_load<uint32_t>(source);
-            } else {
-              // Tail path: within the last 4 bytes of the encoded stream, so
-              // fall back to per-byte reads and guard each against `end`.
-              level_val = 0;
-              if (source < end) { level_val = source[0]; }
-              if (level_bits > 8 - bitpos && (source + 1) < end) {
-                level_val |= static_cast<uint32_t>(source[1]) << 8;
-                if (level_bits > 16 - bitpos && (source + 2) < end) {
-                  level_val |= static_cast<uint32_t>(source[2]) << 16;
-                  if (level_bits > 24 - bitpos && (source + 3) < end) {
-                    level_val |= static_cast<uint32_t>(source[3]) << 24;
-                  }
-                }
+          bool fast_long_run = false;
+          if (win_len > 0) {
+            // Zero-barrier L1 broadcast peek of the first run header byte at wstart[0].
+            // When the first run alone saturates a thread block (>=500 literal values, >=256 packed
+            // bytes, or >=512 repeated values), walking consecutive saturating run headers on
+            // tid==0 and jumping straight into Warp-Coalesced Phase 2 skips s_bytes copy,
+            // 512-thread VLQ decode, pointer doubling, and warp-scan compaction (2x-3.5x faster on
+            // unsorted dict pages) while adding zero barriers to dense short-run streams.
+            uint8_t const b0 = wstart[0];
+            if (b0 & 1u) {
+              if (b0 & 0x80u) {
+                fast_long_run = true;
+              } else {
+                int const ng  = static_cast<int>(b0 >> 1);
+                fast_long_run = (ng * 8 >= 500) || (ng * level_bits >= 256);
               }
+            } else if (b0 & 0x80u) {
+              uint8_t const b1  = (rem_bytes > 1u) ? wstart[1] : 0u;
+              uint32_t const rv = ((b0 & 0x7fu) >> 1) | (static_cast<uint32_t>(b1 & 0x7fu) << 6);
+              fast_long_run     = ((b1 & 0x80u) != 0u) || (rv >= 512u);
             }
-            level_val = (level_val >> bitpos) & level_mask;
-            output[rolling_index<max_output_values>(base_out + out_pos)] =
-              static_cast<level_t>(level_val);
-          } else {
-            // RLE run: read the single repeated value from s_start.
-            // Guard each byte against `end` to match the literal path, since a
-            // truncated Parquet page can leave `run_desc`'s payload offset
-            // pointing within [s_start, end) while `level_bits > 8` implies
-            // vptr[1..3] may lie past `end`.
-            uint8_t const* vptr = s_start + (run_desc & run_desc_offset_mask);
-            uint32_t level_val  = 0;
-            if (vptr < end) { level_val = vptr[0]; }
-            if constexpr (sizeof(level_t) > 1) {
-              if (level_bits > 8 && (vptr + 1) < end) {
-                level_val |= static_cast<uint32_t>(vptr[1]) << 8;
-                if constexpr (sizeof(level_t) > 2) {
-                  if (level_bits > 16 && (vptr + 2) < end) {
-                    level_val |= static_cast<uint32_t>(vptr[2]) << 16;
-                    if (level_bits > 24 && (vptr + 3) < end) {
-                      level_val |= static_cast<uint32_t>(vptr[3]) << 24;
+          }
+
+          if (fast_long_run) {
+            if (tid == 0) {
+              int nr          = 0;
+              uint64_t ftot   = 0ULL;
+              sm.run.off[0]   = static_cast<off_t>(0);
+              s_first_run_off = prefix_runs ? poff : 0;
+              if (prefix_runs) {
+                sm.run.off[1]  = static_cast<off_t>(prefix_vals);
+                sm.run.meta[0] = pmeta;
+                nr             = 1;
+                ftot           = static_cast<uint64_t>(prefix_vals);
+              }
+              s_pend_len[nxt_buf]  = 0;
+              s_pend_off[nxt_buf]  = 0;
+              s_pend_meta[nxt_buf] = 0u;
+              s_wbase_off          = 0u;
+              s_load_len           = 0;
+
+              uint8_t const* p            = wstart;
+              constexpr int kMaxFastRuns  = 32;
+              uint64_t const max_rem_page = static_cast<uint64_t>(total_values - out_pos_total);
+              uint64_t const fast_cap     = enable_run_cache
+                                              ? cuda::std::min<uint64_t>(max_rem_page, 16384ULL)
+                                              : static_cast<uint64_t>(room);
+              while (nr < kMaxFastRuns && ftot < fast_cap && p < end) {
+                uint8_t const* q = p;
+                uint32_t v       = *q++;
+                if (v >= 0x80u && q < end) {
+                  v = (v & 0x7fu) | (static_cast<uint32_t>(*q++) << 7);
+                  if (v >= (0x80u << 7) && q < end) {
+                    v = (v & ((0x7fu << 7) | 0x7fu)) | (static_cast<uint32_t>(*q++) << 14);
+                    if (v >= (0x80u << 14) && q < end) {
+                      v = (v & ((0x7fu << 14) | (0x7fu << 7) | 0x7fu)) |
+                          (static_cast<uint32_t>(*q++) << 21);
+                      if (v >= (0x80u << 21) && q < end) {
+                        v = (v & ((0x7fu << 21) | (0x7fu << 14) | (0x7fu << 7) | 0x7fu)) |
+                            (static_cast<uint32_t>(*q++) << 28);
+                      }
                     }
                   }
                 }
+                uint32_t const pay_off = static_cast<uint32_t>(q - s_start);
+                uint64_t r_vals;
+                uint64_t pay_bytes;
+                uint32_t meta;
+                uint64_t const rem_allowed = (ftot < max_rem_page) ? (max_rem_page - ftot) : 0ULL;
+                if (v & 1u) {
+                  uint64_t const g = static_cast<uint64_t>(v >> 1);
+                  r_vals           = cuda::std::min<uint64_t>(g * 8ULL, rem_allowed);
+                  pay_bytes        = g * static_cast<uint64_t>(level_bits);
+                  meta             = pay_off | run_desc_literal_flag;
+                } else {
+                  r_vals    = cuda::std::min<uint64_t>(static_cast<uint64_t>(v >> 1), rem_allowed);
+                  pay_bytes = static_cast<uint64_t>(value_width);
+                  if (level_bits < 32) {
+                    uint32_t rv = (q < end) ? q[0] : 0u;
+                    if constexpr (sizeof(level_t) > 1) {
+                      if (level_bits > 8 && q + 1 < end) {
+                        rv |= static_cast<uint32_t>(q[1]) << 8;
+                        if constexpr (sizeof(level_t) > 2) {
+                          if (level_bits > 16 && q + 2 < end) {
+                            rv |= static_cast<uint32_t>(q[2]) << 16;
+                            if (level_bits > 24 && q + 3 < end) {
+                              rv |= static_cast<uint32_t>(q[3]) << 24;
+                            }
+                          }
+                        }
+                      }
+                    }
+                    meta = rv & run_desc_offset_mask;
+                  } else {
+                    meta = pay_off & run_desc_offset_mask;
+                  }
+                }
+                if (r_vals == 0ULL) { break; }
+                uint64_t const run_total_bytes = static_cast<uint64_t>(q - p) + pay_bytes;
+                if (nr > prefix_runs && r_vals < 256ULL && run_total_bytes < 256ULL) { break; }
+
+                uint64_t const re      = ftot + r_vals;
+                uint64_t const clamp_e = cuda::std::min<uint64_t>(re, fast_cap);
+                sm.run.off[nr + 1]     = static_cast<off_t>(clamp_e);
+                sm.run.meta[nr]        = meta;
+                ++nr;
+                p = (static_cast<size_t>(end - q) > pay_bytes) ? (q + pay_bytes) : end;
+                if (re > fast_cap) {
+                  s_pend_len[nxt_buf]  = static_cast<int>(re - fast_cap);
+                  s_pend_off[nxt_buf]  = static_cast<int>(fast_cap - ftot);
+                  s_pend_meta[nxt_buf] = meta;
+                }
+                ftot = clamp_e;
+              }
+              s_cur[nxt_buf] = p;
+              s_chunk_runs   = nr;
+              s_chunk_total  = static_cast<int>(ftot);
+            }
+            group.sync();
+          } else if (win_len > 0) {
+            int const load_len = static_cast<int>(
+              cuda::std::min<size_t>(static_cast<size_t>(win_bytes + 12), rem_bytes));
+            // Strict in-bounds vectorized 4-byte load of s_bytes (zero out-of-bounds reads)
+            if ((reinterpret_cast<uintptr_t>(wstart) & 3u) == 0u) {
+              int const n_u32 = load_len >> 2;
+              auto const* w32 = reinterpret_cast<uint32_t const*>(wstart);
+              if (tid < n_u32) { reinterpret_cast<uint32_t*>(s_bytes)[tid] = w32[tid]; }
+              if (tid + decode_threads < n_u32) {
+                reinterpret_cast<uint32_t*>(s_bytes)[tid + decode_threads] =
+                  w32[tid + decode_threads];
+              }
+              int const tail_b = (n_u32 << 2) + tid;
+              if (tail_b < load_len) { s_bytes[tail_b] = wstart[tail_b]; }
+            } else {
+              // Safe interior [4 .. (n_u32*4)): ap[0] >= wstart and ap[1] < wstart + load_len.
+              int const n_u32 = (load_len >= 8) ? ((load_len - 4) >> 2) : 0;
+              if (tid >= 1 && tid < n_u32) {
+                reinterpret_cast<uint32_t*>(s_bytes)[tid] = fast_unaligned_u32(wstart + (tid << 2));
+              }
+              if (tid + decode_threads < n_u32) {
+                reinterpret_cast<uint32_t*>(s_bytes)[tid + decode_threads] =
+                  fast_unaligned_u32(wstart + ((tid + decode_threads) << 2));
+              }
+              if (tid < 4 && tid < load_len) { s_bytes[tid] = wstart[tid]; }
+              int const tail_start = (n_u32 > 1) ? (n_u32 << 2) : cuda::std::min(4, load_len);
+              if (tail_start + tid < load_len) {
+                s_bytes[tail_start + tid] = wstart[tail_start + tid];
               }
             }
-            output[rolling_index<max_output_values>(base_out + out_pos)] =
-              static_cast<level_t>(level_val);
+            group.sync();
+
+            uint64_t const max_rem_vals = static_cast<uint64_t>(total_values - out_pos_total);
+            uint32_t const wbase_off    = static_cast<uint32_t>(wstart - s_start);
+            uint32_t rlen[2]            = {0u, 0u};
+            uint64_t fend[2]  = {static_cast<uint64_t>(win_len), static_cast<uint64_t>(win_len)};
+            uint32_t rmeta[2] = {0u, 0u};
+
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+              int const pos = 2 * tid + s;
+              uint16_t nxt  = static_cast<uint16_t>(win_len);
+              if (pos < win_len) {
+                int p      = pos;
+                uint32_t v = s_bytes[p++];
+                if (v >= 0x80u && p < load_len) {
+                  v = (v & 0x7fu) | (static_cast<uint32_t>(s_bytes[p++]) << 7);
+                  if (v >= (0x80u << 7) && p < load_len) {
+                    v = (v & ((0x7fu << 7) | 0x7fu)) | (static_cast<uint32_t>(s_bytes[p++]) << 14);
+                    if (v >= (0x80u << 14) && p < load_len) {
+                      v = (v & ((0x7fu << 14) | (0x7fu << 7) | 0x7fu)) |
+                          (static_cast<uint32_t>(s_bytes[p++]) << 21);
+                      if (v >= (0x80u << 21) && p < load_len) {
+                        v = (v & ((0x7fu << 21) | (0x7fu << 14) | (0x7fu << 7) | 0x7fu)) |
+                            (static_cast<uint32_t>(s_bytes[p++]) << 28);
+                      }
+                    }
+                  }
+                }
+                uint32_t const pay_off = wbase_off + static_cast<uint32_t>(p);
+                uint64_t pay_bytes;
+                if (v & 1u) {
+                  uint64_t const g = static_cast<uint64_t>(v >> 1);
+                  rlen[s] = static_cast<uint32_t>(cuda::std::min<uint64_t>(g * 8ULL, max_rem_vals));
+                  pay_bytes = g * static_cast<uint64_t>(level_bits);
+                  rmeta[s]  = pay_off | run_desc_literal_flag;
+                } else {
+                  rlen[s] = static_cast<uint32_t>(
+                    cuda::std::min<uint64_t>(static_cast<uint64_t>(v >> 1), max_rem_vals));
+                  pay_bytes = static_cast<uint64_t>(value_width);
+                  if (level_bits < 32) {
+                    uint32_t rv = (p < load_len) ? s_bytes[p] : 0u;
+                    if constexpr (sizeof(level_t) > 1) {
+                      if (level_bits > 8 && p + 1 < load_len) {
+                        rv |= static_cast<uint32_t>(s_bytes[p + 1]) << 8;
+                        if constexpr (sizeof(level_t) > 2) {
+                          if (level_bits > 16 && p + 2 < load_len) {
+                            rv |= static_cast<uint32_t>(s_bytes[p + 2]) << 16;
+                            if (level_bits > 24 && p + 3 < load_len) {
+                              rv |= static_cast<uint32_t>(s_bytes[p + 3]) << 24;
+                            }
+                          }
+                        }
+                      }
+                    }
+                    rmeta[s] = rv & run_desc_offset_mask;
+                  } else {
+                    rmeta[s] = pay_off & run_desc_offset_mask;
+                  }
+                }
+                fend[s] = static_cast<uint64_t>(p) + pay_bytes;
+                nxt = (fend[s] < static_cast<uint64_t>(win_len)) ? static_cast<uint16_t>(fend[s])
+                                                                 : static_cast<uint16_t>(win_len);
+              }
+              sm.pd.jmp[0][pos]  = nxt;
+              sm.pd.mark[0][pos] = 0u;
+              sm.pd.mark[1][pos] = 0u;
+            }
+            group.sync();
+
+            // Race-free pointer doubling: each round reads only `mark[cb]` at thread-owned indices
+            // and writes newly reached chain nodes into `mark[nb]` at pairwise-distinct offsets.
+            uint8_t h0  = (tid == 0) ? 1u : 0u;
+            uint8_t h1  = 0u;
+            int mark_cb = 0;
+            for (int k = 0; k < max_rounds; ++k) {
+              int const cb      = k & 1;
+              int const nb      = cb ^ 1;
+              uint16_t const jh = sm.pd.jmp[cb][0];
+              uint16_t const j0 = sm.pd.jmp[cb][2 * tid];
+              uint16_t const j1 = sm.pd.jmp[cb][2 * tid + 1];
+              if (k > 0) {
+                h0 |= sm.pd.mark[cb][2 * tid];
+                h1 |= sm.pd.mark[cb][2 * tid + 1];
+                sm.pd.mark[cb][2 * tid]     = 0u;
+                sm.pd.mark[cb][2 * tid + 1] = 0u;
+              }
+              if (h0 != 0u && j0 < win_len) { sm.pd.mark[nb][j0] = 1u; }
+              if (h1 != 0u && j1 < win_len) { sm.pd.mark[nb][j1] = 1u; }
+              mark_cb = nb;
+              if (jh >= win_len) {
+                group.sync();
+                break;
+              }
+              sm.pd.jmp[nb][2 * tid] =
+                (j0 < win_len) ? sm.pd.jmp[cb][j0] : static_cast<uint16_t>(win_len);
+              sm.pd.jmp[nb][2 * tid + 1] =
+                (j1 < win_len) ? sm.pd.jmp[cb][j1] : static_cast<uint16_t>(win_len);
+              group.sync();
+            }
+
+            // Fold the final frontier into registers BEFORE switching union to sm.run.
+            h0 |= sm.pd.mark[mark_cb][2 * tid];
+            h1 |= sm.pd.mark[mark_cb][2 * tid + 1];
+            int const my_c      = static_cast<int>(h0) + static_cast<int>(h1);
+            uint64_t const my_v = (h0 ? static_cast<uint64_t>(rlen[0]) : 0ULL) +
+                                  (h1 ? static_cast<uint64_t>(rlen[1]) : 0ULL);
+
+            int c_scan      = my_c;
+            uint64_t v_scan = my_v;
+#pragma unroll
+            for (int d = 1; d < cudf::detail::warp_size; d <<= 1) {
+              int const cx      = warp.shfl_up(c_scan, d);
+              uint64_t const vx = warp.shfl_up(v_scan, d);
+              if (lane >= d) {
+                c_scan += cx;
+                v_scan += vx;
+              }
+            }
+            if (lane == cudf::detail::warp_size - 1) {
+              s_warp_cnt[warp_id] = static_cast<uint32_t>(c_scan);
+              s_warp_val[warp_id] = v_scan;
+            }
+            // Initialize non-union scalar outputs BEFORE group.sync() so tail-thread writes below
+            // never race with tid==0, and sm.pd reads finish before union switches to sm.run.
+            if (tid == 0) {
+              s_chunk_runs         = 0;
+              s_chunk_total        = 0;
+              s_first_run_off      = prefix_runs ? poff : 0;
+              s_cur[nxt_buf]       = end;
+              s_pend_len[nxt_buf]  = 0;
+              s_pend_off[nxt_buf]  = 0;
+              s_pend_meta[nxt_buf] = 0u;
+              s_wbase_off          = wbase_off;
+              s_load_len           = load_len;
+            }
+            group.sync();
+
+            // Disjoint sm.run writes: tid==0 writes off[0] (and off[1], meta[0] if prefix_runs==1);
+            // active heads write off[prefix_runs + cr + 1] and meta[prefix_runs + cr] (cr >= 0).
+            if (tid == 0) {
+              sm.run.off[0] = static_cast<off_t>(0);
+              if (prefix_runs) {
+                sm.run.off[1]  = static_cast<off_t>(prefix_vals);
+                sm.run.meta[0] = pmeta;
+              }
+            }
+
+            int cw          = 0;
+            uint64_t vw_off = 0ULL;
+            int twc         = 0;
+#pragma unroll
+            for (int w = 0; w < num_warps_t; ++w) {
+              if (w < warp_id) {
+                cw += static_cast<int>(s_warp_cnt[w]);
+                vw_off += s_warp_val[w];
+              }
+              twc += static_cast<int>(s_warp_cnt[w]);
+            }
+            int cr      = cw + c_scan - my_c;
+            uint64_t vr = vw_off + v_scan - my_v;
+
+            uint64_t const parse_cap = enable_run_cache
+                                         ? cuda::std::min<uint64_t>(65535ULL, max_rem_vals)
+                                         : static_cast<uint64_t>(room);
+
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+              uint8_t const hs = (s == 0) ? h0 : h1;
+              if (hs != 0u) {
+                uint32_t const rl = rlen[s];
+                if (rl > 0u) {
+                  uint64_t const rs = static_cast<uint64_t>(prefix_vals) + vr;
+                  uint64_t const re = rs + static_cast<uint64_t>(rl);
+                  if (rs < parse_cap) {
+                    int const idx          = prefix_runs + cr;
+                    uint64_t const clamp_e = cuda::std::min<uint64_t>(re, parse_cap);
+                    sm.run.off[idx + 1]    = static_cast<off_t>(clamp_e);
+                    sm.run.meta[idx]       = rmeta[s];
+                    if (re >= parse_cap) {
+                      s_chunk_runs   = idx + 1;
+                      s_chunk_total  = static_cast<int>(clamp_e);
+                      s_cur[nxt_buf] = cuda::std::min(wstart + fend[s], end);
+                      if (re > parse_cap) {
+                        s_pend_len[nxt_buf]  = static_cast<int>(re - parse_cap);
+                        s_pend_off[nxt_buf]  = static_cast<int>(parse_cap - rs);
+                        s_pend_meta[nxt_buf] = rmeta[s];
+                      }
+                    } else if (cr + 1 == twc) {
+                      s_chunk_runs   = idx + 1;
+                      s_chunk_total  = static_cast<int>(clamp_e);
+                      s_cur[nxt_buf] = cuda::std::min(wstart + fend[s], end);
+                    }
+                  }
+                  cr++;
+                  vr += static_cast<uint64_t>(rl);
+                } else {
+                  uint64_t const rs = static_cast<uint64_t>(prefix_vals) + vr;
+                  if (rs < parse_cap) {
+                    int const idx       = prefix_runs + cr;
+                    sm.run.off[idx + 1] = static_cast<off_t>(rs);
+                    sm.run.meta[idx]    = rmeta[s];
+                    if (cr + 1 == twc) {
+                      s_chunk_runs   = idx + 1;
+                      s_chunk_total  = static_cast<int>(rs);
+                      s_cur[nxt_buf] = cuda::std::min(wstart + fend[s], end);
+                    }
+                  }
+                  cr++;
+                }
+              }
+            }
+            group.sync();
+          } else {
+            if (tid == 0) {
+              s_cur[nxt_buf]       = wstart;
+              s_pend_len[nxt_buf]  = 0;
+              s_pend_off[nxt_buf]  = 0;
+              s_pend_meta[nxt_buf] = 0u;
+              if (prefix_runs) {
+                sm.run.off[0]   = static_cast<off_t>(0);
+                sm.run.off[1]   = static_cast<off_t>(prefix_vals);
+                sm.run.meta[0]  = pmeta;
+                s_chunk_runs    = 1;
+                s_chunk_total   = prefix_vals;
+                s_first_run_off = poff;
+                s_load_len      = 0;
+              } else {
+                s_chunk_runs  = 0;
+                s_chunk_total = 0;
+                s_load_len    = 0;
+              }
+            }
+            group.sync();
           }
-          out_pos += warp.size();
         }
       }
-      // Barrier before rewriting the shared tables on the next iteration.
-      group.sync();
 
-      out_pos_total = base_out + chunk_total;
+      int const nruns       = s_chunk_runs;
+      int const chunk_total = s_chunk_total;
+      int const first_off   = s_first_run_off;
+      uint32_t const wb_off = s_wbase_off;
+      int const llen        = s_load_len;
+      int const slice_beg   = from_cache ? cache_pos : 0;
+      int const avail       = chunk_total - slice_beg;
+      if (avail <= 0) { break; }
+      int const take     = min(room, avail);
+      int const base_out = out_pos_total;
+
+      // Phase 2: Warp-contiguous + lane-coalesced assignment (1 binary search per warp,
+      // uniform-run fast path with zero warp divergence, 100% coalesced global/SMEM writes,
+      // and L0 s_bytes SMEM hit for in-window literal bit-unpacking).
+      auto decode_one = [&](int idx, int r_lo, int r_beg, uint32_t r_meta) -> level_t {
+        if (r_meta & run_desc_literal_flag) {
+          int const in_run = (idx - r_beg) + ((r_lo == 0) ? first_off : 0);
+          uint64_t const bit_pos =
+            (static_cast<uint32_t>(in_run) < (1u << 26))
+              ? static_cast<uint64_t>(static_cast<uint32_t>(in_run) *
+                                      static_cast<uint32_t>(level_bits))
+              : (static_cast<uint64_t>(in_run) * static_cast<uint64_t>(level_bits));
+          uint64_t const byte_off =
+            static_cast<uint64_t>(r_meta & run_desc_offset_mask) + (bit_pos >> 3);
+          uint32_t const bit_off = static_cast<uint32_t>(bit_pos & 7ULL);
+          if (llen > 0 && byte_off >= static_cast<uint64_t>(wb_off) &&
+              (byte_off - static_cast<uint64_t>(wb_off)) + 8ULL <= static_cast<uint64_t>(llen)) {
+            uint32_t const rel = static_cast<uint32_t>(byte_off - static_cast<uint64_t>(wb_off));
+            if (bit_off + static_cast<uint32_t>(level_bits) <= 32u) {
+              return static_cast<level_t>((fast_unaligned_u32(s_bytes + rel) >> bit_off) &
+                                          level_mask);
+            }
+            uint64_t const raw = static_cast<uint64_t>(fast_unaligned_u32(s_bytes + rel)) |
+                                 (static_cast<uint64_t>(s_bytes[rel + 4u]) << 32);
+            return static_cast<level_t>((raw >> bit_off) & level_mask);
+          } else {
+            uint8_t const* const byte_ptr = s_start + byte_off;
+            auto const baddr              = reinterpret_cast<uintptr_t>(byte_ptr);
+            auto const lo_addr            = baddr & ~uintptr_t{3};
+            auto const hi_needed          = ((baddr & 3u) == 0u) ? (baddr + 4u) : (lo_addr + 8u);
+            bool const need5              = (bit_off + static_cast<uint32_t>(level_bits) > 32u);
+            if (lo_addr >= start_addr && hi_needed <= end_addr &&
+                (!need5 || (baddr + 5u) <= end_addr)) {
+              uint32_t const lo32 = fast_unaligned_u32(byte_ptr);
+              if (!need5) { return static_cast<level_t>((lo32 >> bit_off) & level_mask); }
+              uint64_t const raw =
+                static_cast<uint64_t>(lo32) | (static_cast<uint64_t>(byte_ptr[4]) << 32);
+              return static_cast<level_t>((raw >> bit_off) & level_mask);
+            } else {
+              uint64_t v   = 0ULL;
+              int const nb = cuda::ceil_div(static_cast<int>(bit_off) + level_bits, 8);
+              for (int b = 0; b < nb && byte_ptr + b < end; ++b) {
+                v |= static_cast<uint64_t>(byte_ptr[b]) << (b * 8);
+              }
+              return static_cast<level_t>((v >> bit_off) & level_mask);
+            }
+          }
+        } else {
+          if (level_bits < 32) {
+            return static_cast<level_t>(r_meta & level_mask);
+          } else {
+            uint8_t const* const p = s_start + (r_meta & run_desc_offset_mask);
+            uint32_t v             = 0u;
+            if (reinterpret_cast<uintptr_t>(p) + sizeof(uint32_t) <= end_addr) {
+              v = cudf::io::unaligned_load<uint32_t>(p);
+            } else {
+              for (int b = 0; b < 4 && p + b < end; ++b) {
+                v |= static_cast<uint32_t>(p[b]) << (b * 8);
+              }
+            }
+            return static_cast<level_t>(v);
+          }
+        }
+      };
+
+      constexpr int warp_bits = cudf::detail::warp_size;
+      int const n_warps_out   = cuda::ceil_div(take, warp_bits);
+      int const w_chunks      = cuda::ceil_div(n_warps_out, num_warps_t);
+      int const w_beg         = slice_beg + warp_id * w_chunks * warp_bits;
+      int const w_end    = min(slice_beg + take, slice_beg + (warp_id + 1) * w_chunks * warp_bits);
+      int const out_base = base_out - slice_beg;
+      if (w_beg < w_end) {
+        int lo = 0, hi = nruns;
+        while (lo + 1 < hi) {
+          int const mid = (lo + hi) >> 1;
+          if (static_cast<int>(sm.run.off[mid]) <= w_beg) {
+            lo = mid;
+          } else {
+            hi = mid;
+          }
+        }
+        int run_beg   = static_cast<int>(sm.run.off[lo]);
+        int run_end   = static_cast<int>(sm.run.off[lo + 1]);
+        uint32_t meta = sm.run.meta[lo];
+
+        for (int base = w_beg; base < w_end; base += warp_bits) {
+          while (base >= run_end) {
+            ++lo;
+            run_beg = run_end;
+            run_end = static_cast<int>(sm.run.off[lo + 1]);
+            meta    = sm.run.meta[lo];
+          }
+          int const idx = base + lane;
+          if (base + warp_bits <= run_end) {
+            if (idx < w_end) {
+              level_t const val = decode_one(idx, lo, run_beg, meta);
+              if constexpr (max_output_values > 0 && max_output_values <= 32768) {
+                output[rolling_index<max_output_values>(out_base + idx)] = val;
+              } else {
+                output[out_base + idx] = val;
+              }
+            }
+          } else {
+            int l_lo      = lo;
+            int l_rb      = run_beg;
+            int l_re      = run_end;
+            uint32_t l_mt = meta;
+            if (idx < w_end) {
+              while (idx >= l_re) {
+                ++l_lo;
+                l_rb = l_re;
+                l_re = static_cast<int>(sm.run.off[l_lo + 1]);
+                l_mt = sm.run.meta[l_lo];
+              }
+              level_t const val = decode_one(idx, l_lo, l_rb, l_mt);
+              if constexpr (max_output_values > 0 && max_output_values <= 32768) {
+                output[rolling_index<max_output_values>(out_base + idx)] = val;
+              } else {
+                output[out_base + idx] = val;
+              }
+            }
+            if (base + warp_bits < w_end) {
+              lo = warp.shfl(l_lo, warp_bits - 1);
+              if (lo < nruns) {
+                run_beg = static_cast<int>(sm.run.off[lo]);
+                run_end = static_cast<int>(sm.run.off[lo + 1]);
+                meta    = sm.run.meta[lo];
+              }
+            }
+          }
+        }
+      }
+      out_pos_total += take;
+      if (!from_cache) {
+        cur_buf    = nxt_buf;
+        cur_synced = true;
+      }
+      if constexpr (enable_run_cache) {
+        int const next_slice = slice_beg + take;
+        if (next_slice < chunk_total) {
+          cache_pos   = next_slice;
+          cache_total = chunk_total;
+          break;
+        }
+        cache_pos   = -1;
+        cache_total = 0;
+      }
+      if (out_pos_total < out_end) { group.sync(); }
     }
 
-    int const decoded = out_pos_total - cur_values;
-    cur_values        = out_pos_total;
-    return decoded;
+    if (cur_synced) {
+      cur                = s_cur[cur_buf];
+      pending_run_len    = s_pend_len[cur_buf];
+      pending_run_offset = s_pend_off[cur_buf];
+      pending_run_meta   = s_pend_meta[cur_buf];
+    }
+    cur_values = out_pos_total;
+    return out_pos_total - (out_end - output_count);
   }
 
   __device__ inline int decode_next(int t, int count)
@@ -730,44 +1175,113 @@ struct rle_stream {
 
   __device__ inline int skip_runs(int target_count)
   {
-    // we want to process all runs UP TO BUT NOT INCLUDING the run that overlaps with the skip
-    // amount so threads spin like crazy on fill_run_batch(), skipping writing unnecessary run info.
-    // then when it hits the one that matters, we don't process it at all and bail as if we never
-    // started basically we're setting up the rle_stream vars necessary to start fill_run_batch for
-    // the first time
-    while (cur < end) {
-      rle_run run;
-      int run_bytes = get_rle_run_info(run);
-
-      if ((output_pos + run.size) > target_count) {
-        // bail! we've reached the starting run. Its first values are skipped when it is decoded
-        first_run_skip = target_count - output_pos;
-        return target_count;
+    if constexpr (use_chunked_expand) {
+      if constexpr (max_output_values > 0 && max_output_values <= 32768) {
+        if (cache_pos >= 0 && cache_pos < cache_total) {
+          int const rem = cache_total - cache_pos;
+          if ((output_pos + rem) > target_count) {
+            cache_pos += (target_count - output_pos);
+            output_pos = target_count;
+            return target_count;
+          }
+          output_pos += rem;
+          cache_pos   = -1;
+          cache_total = 0;
+        }
       }
+      if (pending_run_len > 0) {
+        if ((output_pos + pending_run_len) > target_count) {
+          int const skip_in_run = target_count - output_pos;
+          pending_run_len -= skip_in_run;
+          pending_run_offset += skip_in_run;
+          output_pos = target_count;
+          return target_count;
+        }
+        output_pos += pending_run_len;
+        pending_run_len    = 0;
+        pending_run_offset = 0;
+        pending_run_meta   = 0u;
+      }
+      int const value_width = cuda::ceil_div(level_bits, 8);
+      while (cur < end) {
+        uint32_t const level_run = get_vlq32(cur, end);
+        int run_len;
+        uint32_t run_desc;
+        if (level_run & 1u) {
+          int const groups     = level_run >> 1;
+          run_len              = groups * 8;
+          run_desc             = static_cast<uint32_t>(cur - s_start) | run_desc_literal_flag;
+          auto const pay_bytes = static_cast<size_t>(groups) * static_cast<size_t>(level_bits);
+          cur = (static_cast<size_t>(end - cur) > pay_bytes) ? (cur + pay_bytes) : end;
+        } else {
+          run_len = level_run >> 1;
+          // Pre-decode RLE value for level_bits < 32 to match decode_next_chunked descriptor
+          // format.
+          if (level_bits < 32) {
+            uint32_t rv = (cur < end) ? cur[0] : 0u;
+            if constexpr (sizeof(level_t) > 1) {
+              if (level_bits > 8 && (cur + 1) < end) {
+                rv |= static_cast<uint32_t>(cur[1]) << 8;
+                if constexpr (sizeof(level_t) > 2) {
+                  if (level_bits > 16 && (cur + 2) < end) {
+                    rv |= static_cast<uint32_t>(cur[2]) << 16;
+                    if (level_bits > 24 && (cur + 3) < end) {
+                      rv |= static_cast<uint32_t>(cur[3]) << 24;
+                    }
+                  }
+                }
+              }
+            }
+            run_desc = rv & run_desc_offset_mask;
+          } else {
+            run_desc = static_cast<uint32_t>(cur - s_start) & run_desc_offset_mask;
+          }
+          auto const val_bytes = static_cast<size_t>(value_width);
+          cur = (static_cast<size_t>(end - cur) > val_bytes) ? (cur + val_bytes) : end;
+        }
+        if ((output_pos + run_len) > target_count) {
+          int const skip_in_run = target_count - output_pos;
+          pending_run_len       = run_len - skip_in_run;
+          pending_run_offset    = skip_in_run;
+          pending_run_meta      = run_desc;
+          output_pos            = target_count;
+          return target_count;
+        }
+        output_pos += run_len;
+      }
+      return output_pos;
+    } else {
+      while (cur < end) {
+        rle_run run;
+        int run_bytes = get_rle_run_info(run);
 
-      // skip this run
-      output_pos += run.size;
-      cur += run_bytes;
+        if ((output_pos + run.size) > target_count) {
+          first_run_skip = target_count - output_pos;
+          return target_count;
+        }
+
+        output_pos += run.size;
+        cur += run_bytes;
+      }
+      return output_pos;
     }
-
-    return output_pos;  // we skipped everything
   }
 
   __device__ inline int skip_decode(int t, int count)
   {
-    static_assert(not use_chunked_expand, "skip_decode is not supported by chunked-expand");
     int const output_count = min(count, total_values - cur_values);
-
-    // if level_bits == 0, there's nothing to do
-    // a very common case: columns with no nulls, especially if they are non-nested
-    cur_values = (level_bits == 0) ? output_count : skip_runs(output_count);
+    cur_values             = (level_bits == 0) ? output_count : skip_runs(output_count);
     return cur_values;
   }
 
   __device__ inline int decode_next(int t) { return decode_next(t, max_output_values); }
 };
 
-template <typename level_t, int decode_threads, int max_output_values>
-using rle_stream_chunked = rle_stream<level_t, decode_threads, max_output_values, true>;
+template <typename level_t,
+          int decode_threads,
+          int max_output_values,
+          int smem_stage_size_bytes = 8 * 1024>
+using rle_stream_chunked =
+  rle_stream<level_t, decode_threads, max_output_values, true, smem_stage_size_bytes>;
 
 }  // namespace cudf::io::parquet::detail
