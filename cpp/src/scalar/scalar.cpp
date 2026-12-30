@@ -51,27 +51,58 @@ fixed_point_scalar<T> const& expect_fixed_point_scalar_type(scalar const& data)
 }
 
 scalar::scalar(data_type type, bool is_valid, cuda::stream_ref stream, cudf::memory_resources mr)
-  : _type(type), _is_valid(is_valid, stream, mr.get_output_mr())
+  : _type(type), _stream(stream), _mr(mr.get_output_mr()), _host_valid(is_valid)
 {
 }
 
 scalar::scalar(scalar const& other, cuda::stream_ref stream, cudf::memory_resources mr)
-  : _type(other.type()), _is_valid(other._is_valid, stream, mr.get_output_mr())
+  : _type(other.type()), _stream(stream), _mr(mr.get_output_mr()), _host_valid(other._host_valid)
 {
+  if (!_host_valid.has_value() && other._is_valid.has_value()) {
+    _is_valid.emplace(*other._is_valid, stream, _mr);
+  }
+}
+
+void scalar::ensure_device_valid() const
+{
+  if (!_is_valid.has_value()) {
+    if (_host_valid.has_value()) {
+      _is_valid.emplace(*_host_valid, _stream, _mr);
+      _stream.sync();
+    } else {
+      _is_valid.emplace(_stream, _mr);
+    }
+  }
 }
 
 data_type scalar::type() const noexcept { return _type; }
 
 void scalar::set_valid_async(bool is_valid, cuda::stream_ref stream)
 {
-  _is_valid.set_value_async(is_valid, stream);
+  _stream     = stream;
+  _host_valid = is_valid;
+  if (_is_valid.has_value()) { _is_valid->set_value_async(is_valid, stream); }
 }
 
-bool scalar::is_valid(cuda::stream_ref stream) const { return _is_valid.value(stream); }
+bool scalar::is_valid(cuda::stream_ref stream) const
+{
+  if (_host_valid.has_value()) { return *_host_valid; }
+  ensure_device_valid();
+  return _is_valid->value(stream);
+}
 
-bool* scalar::validity_data() { return _is_valid.data(); }
+bool* scalar::validity_data()
+{
+  ensure_device_valid();
+  _host_valid.reset();
+  return _is_valid->data();
+}
 
-bool const* scalar::validity_data() const { return _is_valid.data(); }
+bool const* scalar::validity_data() const
+{
+  ensure_device_valid();
+  return _is_valid->data();
+}
 
 string_scalar::string_scalar(std::string_view string,
                              bool is_valid,
@@ -244,8 +275,7 @@ fixed_width_scalar<T>::fixed_width_scalar(T value,
                                           bool is_valid,
                                           cuda::stream_ref stream,
                                           cudf::memory_resources mr)
-  : scalar(data_type(type_to_id<T>()), is_valid, stream, mr),
-    _data(value, stream, mr.get_output_mr())
+  : scalar(data_type(type_to_id<T>()), is_valid, stream, mr), _host_value(value)
 {
 }
 
@@ -262,33 +292,56 @@ template <typename T>
 fixed_width_scalar<T>::fixed_width_scalar(fixed_width_scalar<T> const& other,
                                           cuda::stream_ref stream,
                                           cudf::memory_resources mr)
-  : scalar{other, stream, mr}, _data(other._data, stream, mr.get_output_mr())
+  : scalar{other, stream, mr}, _host_value(other._host_value)
 {
+  if (!_host_value.has_value() && other._data.has_value()) {
+    _data.emplace(*other._data, stream, this->_mr);
+  }
+}
+
+template <typename T>
+void fixed_width_scalar<T>::ensure_device_data() const
+{
+  if (!_data.has_value()) {
+    if (_host_value.has_value()) {
+      _data.emplace(*_host_value, this->_stream, this->_mr);
+      this->_stream.sync();
+    } else {
+      _data.emplace(this->_stream, this->_mr);
+    }
+  }
 }
 
 template <typename T>
 void fixed_width_scalar<T>::set_value(T value, cuda::stream_ref stream)
 {
-  _data.set_value_async(value, stream);
+  this->_stream = stream;
+  _host_value   = value;
+  if (_data.has_value()) { _data->set_value_async(value, stream); }
   this->set_valid_async(true, stream);
 }
 
 template <typename T>
 T fixed_width_scalar<T>::value(cuda::stream_ref stream) const
 {
-  return _data.value(stream);
+  if (_host_value.has_value()) { return *_host_value; }
+  ensure_device_data();
+  return _data->value(stream);
 }
 
 template <typename T>
 T* fixed_width_scalar<T>::data()
 {
-  return _data.data();
+  ensure_device_data();
+  _host_value.reset();
+  return _data->data();
 }
 
 template <typename T>
 T const* fixed_width_scalar<T>::data() const
 {
-  return _data.data();
+  ensure_device_data();
+  return _data->data();
 }
 
 /**

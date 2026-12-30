@@ -15,8 +15,10 @@
 #include <rmm/device_scalar.hpp>
 
 #include <cuda/buffer>
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -65,10 +67,19 @@ class scalar {
   void set_valid_async(bool is_valid, cuda::stream_ref stream = cudf::get_default_stream());
 
   /**
+   * @brief Returns whether the validity flag is currently stored on the host.
+   *
+   * @return true Validity can be read directly on the host without stream synchronization.
+   * @return false Validity lives in device memory.
+   */
+  [[nodiscard]] bool has_host_valid() const noexcept { return _host_valid.has_value(); }
+
+  /**
    * @brief Indicates whether the scalar contains a valid value.
    *
-   * @note Using the value when `is_valid() == false` is undefined behavior. In addition, this
-   * function does a stream synchronization.
+   * @note Using the value when `is_valid() == false` is undefined behavior. When validity is
+   * device-backed, this function synchronizes the given stream; when host-backed, it returns
+   * directly without synchronization.
    *
    * @param stream CUDA stream used for device memory operations.
    * @return true Value is valid
@@ -91,8 +102,17 @@ class scalar {
   [[nodiscard]] bool const* validity_data() const;
 
  protected:
-  data_type _type{type_id::EMPTY};              ///< Logical type of value in the scalar
-  cudf::detail::device_scalar<bool> _is_valid;  ///< Device bool signifying validity
+  data_type _type{type_id::EMPTY};  ///< Logical type of value in the scalar
+  cuda::stream_ref _stream{cudf::get_default_stream()};
+  cuda::mr::device_resource_ref _mr{cudf::get_current_device_resource_ref()};
+  std::optional<bool> _host_valid;  ///< Host validity when host-backed
+  mutable std::optional<cudf::detail::device_scalar<bool>>
+    _is_valid;  ///< Lazy device bool signifying validity
+
+  /**
+   * @brief Materialize device validity storage on demand for callers requiring a device pointer.
+   */
+  void ensure_device_valid() const;
 
   /**
    * @brief Move constructor for scalar.
@@ -173,6 +193,23 @@ class fixed_width_scalar : public scalar {
   void set_value(T value, cuda::stream_ref stream = cudf::get_default_stream());
 
   /**
+   * @brief Returns whether the scalar value is currently stored on the host.
+   *
+   * @return true Value is available on the host for zero-sync reads and by-value kernel arguments.
+   * @return false Value resides in device memory.
+   */
+  [[nodiscard]] bool has_host_value() const noexcept { return _host_value.has_value(); }
+
+  /**
+   * @brief Returns the host-backed value without stream synchronization.
+   *
+   * @note Caller must ensure `has_host_value()` is true.
+   *
+   * @return Host-stored scalar value
+   */
+  [[nodiscard]] T host_value() const noexcept { return *_host_value; }
+
+  /**
    * @brief Get the value of the scalar.
    *
    * @param stream CUDA stream used for device memory operations.
@@ -193,7 +230,14 @@ class fixed_width_scalar : public scalar {
   [[nodiscard]] T const* data() const;
 
  protected:
-  cudf::detail::device_scalar<T> _data;  ///< device memory containing the value
+  std::optional<T> _host_value;  ///< Host value when host-backed
+  mutable std::optional<cudf::detail::device_scalar<T>>
+    _data;  ///< Lazy device memory containing the value
+
+  /**
+   * @brief Materialize device value storage on demand for callers requiring a device pointer.
+   */
+  void ensure_device_data() const;
 
   /**
    * @brief Construct a new fixed width scalar object.
